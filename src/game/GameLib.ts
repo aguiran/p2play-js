@@ -15,6 +15,7 @@ import {
   InventoryUpdateMessage,
   MoveMessage,
   NetMessage,
+  NetMessageMeta,
   ObjectTransferMessage,
   PlayerId,
   SendOptions,
@@ -67,7 +68,7 @@ export class P2PGameLibrary {
     this.movement = new MovementSystem(this.bus, () => this.state.getState(), this.options.movement ?? {}, () => this.localId);
 
     // Route network messages to state manager
-    this.unsubs.push(this.bus.on("netMessage", (msg: NetMessage) => this.state.handleNetMessage(msg)));
+    this.unsubs.push(this.bus.on("netMessage", (msg: NetMessage, meta?: NetMessageMeta) => this.state.handleNetMessage(msg, meta)));
 
     // When we become host, push a fresh full state to stabilize all peers
     this.unsubs.push(this.bus.on("hostChange", (hostId: PlayerId) => {

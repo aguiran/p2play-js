@@ -1,6 +1,6 @@
 import { EventBus } from "../events/EventBus.js";
 import { BACKPRESSURE_THRESHOLD_BYTES, CONNECT_TIMEOUT_MS, OFFER_RETRY_DELAY_MS, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS } from "../defaults.js";
-import { BackpressureOptions, BackpressureStrategy, DebugOptions, NetMessage, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
+import { BackpressureOptions, BackpressureStrategy, DebugOptions, NetMessage, NetMessageMeta, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
 import { createSerializer, Serializer } from "./serialization.js";
 
 export interface SignalingAdapter {
@@ -355,7 +355,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       info.dcReliable = dc;
     }
     dc.binaryType = "arraybuffer";
-    dc.onmessage = (ev) => this.onMessage(info.id, ev.data);
+    dc.onmessage = (ev) => this.onMessage(info.id, ev.data, kind);
     dc.onopen = () => {
       const outbox = kind === "unreliable" ? info.outboxUnreliable : info.outboxReliable;
       if (outbox && outbox.length) {
@@ -626,8 +626,11 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     this.electHost();
   }
 
-  private onMessage(from: PlayerId, data: string | ArrayBuffer) {
+  private onMessage(from: PlayerId, data: string | ArrayBuffer, kind?: "unreliable" | "reliable") {
     if (this.disposed) return;
+    // Tell consumers which channel delivered the message: the reliable channel is ordered
+    // and exactly-once, so per-sender sequence filtering only makes sense for the other one.
+    const meta: NetMessageMeta = { reliable: kind === "reliable" };
     if (typeof data === "string") {
       let msg: unknown;
       try {
@@ -657,13 +660,13 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         return;
       }
       (m as unknown as NetMessage).from = from; // transport identity overrides payload (anti-spoofing)
-      this.bus.emit("netMessage", m as unknown as NetMessage);
+      this.bus.emit("netMessage", m as unknown as NetMessage, meta);
     } else {
       // binary path via serializer
       try {
         const msg = this.serializer.decode(data as ArrayBuffer) as NetMessage;
         (msg as NetMessage).from = from; // transport identity overrides payload (anti-spoofing)
-        this.bus.emit("netMessage", msg);
+        this.bus.emit("netMessage", msg, meta);
       } catch {
         if (this.debug.enabled) console.debug("[p2play] parse dropped: invalid binary frame");
       }

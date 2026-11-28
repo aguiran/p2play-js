@@ -158,6 +158,12 @@ export type NetMessage =
   | DeltaStateMessage
   | SharedPayloadMessage;
 
+/** How a network message reached us. */
+export interface NetMessageMeta {
+  /** True when the message arrived on the reliable (ordered, exactly-once) DataChannel. */
+  reliable?: boolean;
+}
+
 export type EventHandlerMap = {
   playerMove: (playerId: PlayerId, position: { x: number; y: number; z?: number }) => void;
   inventoryUpdate: (playerId: PlayerId, inventory: InventoryItem[]) => void;
@@ -168,7 +174,7 @@ export type EventHandlerMap = {
   peerLeave: (playerId: PlayerId) => void;
   ping: (playerId: PlayerId, ms: number) => void;
   sharedPayload: (from: PlayerId, payload: unknown, channel?: string) => void;
-  netMessage: (msg: NetMessage) => void;
+  netMessage: (msg: NetMessage, meta?: NetMessageMeta) => void;
   hostChange: (hostId: PlayerId) => void;
   maxCapacityReached: (maxPlayers: number) => void;
 };
