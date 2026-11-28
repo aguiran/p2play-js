@@ -166,7 +166,7 @@ Reliable binary messages go through the flow-controlled queue described below; `
 
 - data is only handed to the DataChannel while `bufferedAmount` is under a high water mark, and resumes when it drains (`bufferedamountlow`);
 - messages larger than the maximum message size are split and reassembled by the receiver;
-- game messages always go before bulk data (file transfers), which only uses the channel under a low water mark.
+- game messages always go before bulk data (file transfers), which only uses the channel under a low water mark. Game messages and bulk data still share one ordered channel: a game message waits behind the bulk data already handed to the channel (at most the low water mark), never behind the rest of the transfer.
 
 The queue is used by `sendReliable`, `broadcastReliable`, `sendBinary`, `broadcastBinary` and transfers. Those methods return a promise that resolves once the message has been handed to the DataChannel, and rejects if the peer leaves first:
 
