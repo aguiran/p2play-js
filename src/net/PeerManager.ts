@@ -58,6 +58,8 @@ export class PeerManager {
   private pingIntervalId?: ReturnType<typeof setInterval>;
   private localId: PlayerId;
   private pendingInitiators: Map<PlayerId, PeerInfo> = new Map();
+  /** Answering side: connections created from a remote offer that are not connected yet. */
+  private pendingResponders: Map<PlayerId, PeerInfo> = new Map();
   private pendingTimeouts: Map<PlayerId, ReturnType<typeof setTimeout>> = new Map();
   private bufferedRemoteIce: Map<PlayerId, RTCIceCandidateInit[]> = new Map();
   private hostId?: PlayerId;
@@ -124,6 +126,13 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           this.pendingInitiators.delete(targetId);
         }
       }
+      // Cleanup answering-side connections of peers no longer in roster
+      for (const [fromId, info] of [...this.pendingResponders.entries()]) {
+        if (!rosterSet.has(fromId)) {
+          try { info.rtc.close(); } catch {}
+          this.pendingResponders.delete(fromId);
+        }
+      }
       // Initiate or re-initiate towards peers present in roster but missing or inactive
       for (const pid of roster) {
         if (pid === this.localId) continue;
@@ -153,12 +162,12 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(from); }
           this.pendingInitiators.delete(from);
           this.peers.set(from, info);
-          this.flushBufferedIce(from, info);
           this.electHost();
         }
         if (!info) return; // stray answer
         if (info.rtc.signalingState !== "have-local-offer") return;
         await info.rtc.setRemoteDescription(desc);
+        // Candidates received before the answer can only be applied once the remote description is set
         this.flushBufferedIce(from, info);
         if (info.negotiating) this.settleNegotiation(info);
       } else if (desc.type === "offer") {
@@ -169,15 +178,24 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           await this.handleRenegotiationOffer(info, desc, from);
           return;
         }
-        // Capacity check: ignore offers if at capacity
-        if (this.getInUseRemoteSlots() >= this.getMaxRemotePeers()) {
+        // Capacity check: ignore offers if at capacity (a pending attempt from the same peer is about to be replaced, so it does not count)
+        const replacedSlots = !info && this.pendingResponders.has(from) ? 1 : 0;
+        if (this.getInUseRemoteSlots() - replacedSlots >= this.getMaxRemotePeers()) {
           if (this.maxPlayers) this.bus.emit("maxCapacityReached", this.maxPlayers);
           return;
         }
         if (info?.rtc.connectionState === "connecting") return;
         if (!info) {
+          // A new offer supersedes a previous attempt from the same peer that never connected
+          const previous = this.pendingResponders.get(from);
+          if (previous) {
+            this.pendingResponders.delete(from);
+            try { previous.rtc.close(); } catch {}
+          }
           info = await this.createPeer(from, false);
-          this.flushBufferedIce(from, info);
+          // Track the connection right away: it only enters `peers` once connected, and the
+          // ICE candidates trickled by the offerer in the meantime must reach it.
+          this.pendingResponders.set(from, info);
           this.electHost();
         }
         if (info.rtc.signalingState !== "stable") return;
@@ -192,7 +210,9 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     this.signaling.onIceCandidate(async (candidate, from) => {
       if (this.disposed) return;
       if (from === this.localId) return; // ignore own
-      const info = this.peers.get(from);
+      // The connection may not be in `peers` yet: offers awaiting an answer and
+      // answering-side connections not connected yet must receive candidates too.
+      const info = this.peers.get(from) ?? this.pendingResponders.get(from) ?? this.pendingInitiators.get(from);
       if (info) {
         if (!info.rtc.remoteDescription) {
           // buffer until we have remote description
@@ -238,6 +258,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         if (info.id !== this.localId && !this.peers.get(info.id)?.joined) {
           // Add peer, elect host, then emit peerJoin to guarantee order hostChange -> peerJoin
           info.joined = true;
+          if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
           this.peers.set(info.id, info);
           this.electHost();
           this.bus.emit("peerJoin", info.id);
@@ -250,6 +271,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(info.id); }
           this.pendingInitiators.delete(info.id);
         }
+        if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
         const existed = this.peers.delete(info.id);
         if (existed && info.joined) {
           info.joined = false;
@@ -464,6 +486,10 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       try { info.rtc.close(); } catch {}
       this.pendingInitiators.delete(pid);
     }
+    for (const [pid, info] of [...this.pendingResponders.entries()]) {
+      try { info.rtc.close(); } catch {}
+      this.pendingResponders.delete(pid);
+    }
     for (const [pid, info] of [...this.peers.entries()]) {
       try { info.rtc.close(); } catch {}
       this.peers.delete(pid);
@@ -536,6 +562,10 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       try { info.rtc.close(); } catch {}
     }
     this.pendingInitiators.clear();
+    for (const info of this.pendingResponders.values()) {
+      try { info.rtc.close(); } catch {}
+    }
+    this.pendingResponders.clear();
     this.bufferedRemoteIce.clear();
     this.hostId = undefined;
     this.hostConfirmedWithPeers = false;
@@ -644,8 +674,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   }
 
   private getInUseRemoteSlots(): number {
-    // Count connected peers plus pending initiators to avoid overshooting capacity
-    return this.peers.size + this.pendingInitiators.size;
+    // Count connected peers plus pending attempts (both sides) to avoid overshooting capacity
+    return this.peers.size + this.pendingInitiators.size + this.pendingResponders.size;
   }
 }
 
