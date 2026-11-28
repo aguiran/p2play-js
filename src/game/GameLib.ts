@@ -203,15 +203,18 @@ export class P2PGameLibrary {
 
   /**
    * Full states received from peers decide whether we hold the room's state:
-   * - from a host that does not hold it ("unsynced"): if we do, we keep ours and hand it over;
-   *   if we do not either, it is applied as before (nobody has anything better);
+   * - from a host that does not hold it ("unsynced"): if we do, we keep ours and hand it over.
+   *   Same if we are not sure to hold it but ours is more advanced (higher tick: it has seen
+   *   changes the host's has not, e.g. we were first in a room that still listed a player
+   *   who was gone). Otherwise it is applied as before: nobody has anything better;
    * - a handover answer that comes after we got the state is ignored;
    * - anything else is applied and makes us a holder of the room's state.
    */
   private routeNetMessage(msg: NetMessage, meta?: NetMessageMeta): void {
     if (msg && msg.t === "state_full" && msg.from !== this.localId && isValidNetMessage(msg)) {
       if (msg.unsynced === true) {
-        if (this.synced) {
+        const theirTick = typeof msg.state.tick === "number" ? msg.state.tick : 0;
+        if (this.synced || this.state.getState().tick > theirTick) {
           this.handOverState(msg.from);
           return;
         }

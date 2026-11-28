@@ -428,7 +428,7 @@ The shared state belongs to the room, not to the host. The host's job is to pass
 
 - A player **holds the room's state** when it was alone in the room when it entered (first roster listing nobody else), or once it has applied the full state of a player that holds it.
 - A host that does not hold it yet still sends its full states as before, but marks them `unsynced: true`. Players that hold the state **do not apply them**; each answers once with its own state (`handover: true`). The host applies the first answer, then broadcasts a regular full state: everyone ends up on the room's state, with the new host.
-- Players that do not hold the state either (everybody just arrived) apply an unsynced state as before.
+- Players that do not hold the state either (everybody just arrived) apply an unsynced state as before, unless their own state is more advanced (higher `tick`, i.e. it has seen changes the host's has not): then they keep it and hand it over too.
 - If nobody answers within `timing.stateHandoverTimeoutMs` (default 2000 ms; e.g. the other players run an older version), the host's own state becomes the room's state, which is what always happened before.
 - After a signaling reconnection (`reconnect: true`), a player must be confirmed again the same way: it does not impose what it kept while it was away.
 

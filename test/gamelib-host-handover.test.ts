@@ -215,6 +215,32 @@ describe('State authority: unsynced host details', () => {
     game.stop();
   });
 
+  it('keeps a more advanced state and hands it over, even when it is not sure to hold the room state', async () => {
+    // B was first, but the room still listed a player who was gone: it could not know it was alone
+    const signaling = createMockSignaling('B');
+    const game = new P2PGameLibrary({ signaling: signaling as never, pingOverlay: { canvas: fakeCanvas } });
+    await game.start();
+    signaling.__triggerRoster(['B', 'ghost']);
+    game.setStateAndBroadcast('B', [{ path: 'objects.built', value: { id: 'built', kind: 'k', data: {} } }]);
+
+    // A newcomer with a smaller id is elected and announces its empty state
+    signaling.__triggerDesc({ type: 'offer', sdp: '' }, 'A');
+    await flush();
+    const pm = (game as unknown as { peers: PeerManager }).peers;
+    const rtc = pm.getPeer('A')!.rtc as unknown as FakeRTCPeerConnection;
+    const reliable = rtc.createDataChannel('game-reliable');
+    rtc.ondatachannel?.({ channel: reliable });
+    reliable.onmessage?.({ data: JSON.stringify({ t: 'state_full', ts: 1, state: { players: {}, inventories: {}, objects: {}, tick: 0 }, unsynced: true }) });
+    reliable.onmessage?.({ data: JSON.stringify({ t: 'state_full', ts: 2, state: { players: {}, inventories: {}, objects: {} }, unsynced: true }) });
+
+    expect(game.getState().objects.built).toBeDefined();
+    const answers = reliable.sent.map((s) => JSON.parse(s as string)).filter((m) => m.t === 'state_full');
+    expect(answers.length).toBe(1);
+    expect(answers[0].handover).toBe(true);
+    expect(answers[0].state.objects.built).toBeDefined();
+    game.stop();
+  });
+
   it('malformed full states change nothing', async () => {
     const { game, sent, receive } = await hostEnteringARoom();
     const count = sent().length;
