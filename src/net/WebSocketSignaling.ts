@@ -13,6 +13,9 @@ type SignalEnvelope = {
 
 const RECONNECT_JITTER = 0.25;
 
+/** Code passed to `onError` when the signaling server could not be reached at all. */
+export const SIGNALING_UNREACHABLE = "signaling_unreachable";
+
 export class WebSocketSignaling implements SignalingAdapter {
   public ws: WebSocket;
   private _wired = false;
@@ -20,6 +23,13 @@ export class WebSocketSignaling implements SignalingAdapter {
   private iceHandlers: Array<(candidate: RTCIceCandidateInit, from: PlayerId) => void> = [];
   private rosterHandlers: Array<(roster: PlayerId[]) => void> = [];
   private isOpen!: Promise<void>;
+  private resolveOpen!: () => void;
+  private rejectOpen!: (error: Error) => void;
+  /** The current `isOpen` promise is settled (a socket opened, or the connection was given up). */
+  private openSettled = false;
+  /** A socket has been open at least once since construction. */
+  private everOpened = false;
+  private unreachableNotified = false;
   private readonly serverUrl: string;
   private readonly reconnect: boolean;
   private closedIntentionally = false;
@@ -40,6 +50,10 @@ export class WebSocketSignaling implements SignalingAdapter {
     options?: {
       reconnect?: boolean;
       roomToken?: string;
+      /**
+       * Called with the server's error code (e.g. "auth_required"), or with "signaling_unreachable"
+       * when the server could not be reached at all (once; with `reconnect` the attempts go on).
+       */
       onError?: (code: string) => void;
       /** Backoff for reconnection: baseMs (default 1000), maxMs (default 30000). Use positive values. */
       reconnectOptions?: { baseMs?: number; maxMs?: number };
@@ -51,9 +65,11 @@ export class WebSocketSignaling implements SignalingAdapter {
     this.onError = options?.onError;
     this.reconnectBaseMs = options?.reconnectOptions?.baseMs ?? RECONNECT_BASE_MS;
     this.reconnectMaxMs = options?.reconnectOptions?.maxMs ?? RECONNECT_MAX_MS;
+    this.resetOpenPromise();
     this.ws = new WebSocket(serverUrl);
-    this.isOpen = new Promise((resolve) => {
-      this.ws.addEventListener("open", () => resolve());
+    this.ws.addEventListener("open", () => {
+      this.everOpened = true;
+      this.resolveOpen();
     });
     this.ensureWired();
     this.ws.addEventListener("close", () => this.handleClose());
@@ -69,8 +85,28 @@ export class WebSocketSignaling implements SignalingAdapter {
     return this.reconnectTimeoutId !== undefined;
   }
 
+  private resetOpenPromise(): void {
+    this.openSettled = false;
+    this.isOpen = new Promise<void>((resolve, reject) => {
+      this.resolveOpen = () => { this.openSettled = true; resolve(); };
+      this.rejectOpen = (error) => { this.openSettled = true; reject(error); };
+    });
+    // The rejection is delivered to whoever awaits register()/announce()/sendIceCandidate();
+    // on its own it must not surface as an unhandled rejection.
+    this.isOpen.catch(() => {});
+  }
+
   private handleClose(): void {
-    if (this.closedIntentionally || !this.reconnect) return;
+    if (this.closedIntentionally) return;
+    if (!this.everOpened && !this.unreachableNotified) {
+      // The server was never reached (refused, DNS failure, wrong URL...): say so instead of
+      // leaving register() pending forever. A failure fires both "error" and "close": notify once.
+      this.unreachableNotified = true;
+      this.onError?.(SIGNALING_UNREACHABLE);
+      // With reconnection enabled the attempts go on and register() resolves once one succeeds.
+      if (!this.reconnect) this.rejectOpen(new Error(`Signaling server unreachable: ${this.serverUrl}`));
+    }
+    if (!this.reconnect) return;
     // A socket failure typically fires both "error" and "close"; only notify the
     // consumer once per disconnect. The flag is cleared on a successful reconnect.
     if (!this.disconnectNotified) {
@@ -97,22 +133,31 @@ export class WebSocketSignaling implements SignalingAdapter {
 
   private doReconnect(): void {
     if (this.closedIntentionally) return;
+    // Keep the pending promise when no socket ever opened: callers already waiting on
+    // register() (initial connection failed) proceed as soon as an attempt succeeds.
+    if (this.openSettled) this.resetOpenPromise();
     this.ws = new WebSocket(this.serverUrl);
-    this.isOpen = new Promise((resolve) => {
-      this.ws.addEventListener("open", () => {
-        if (this.closedIntentionally) {
-          resolve();
-          return;
-        }
-        this.reconnectAttempt = 0;
-        this.disconnectNotified = false;
-        this._wired = false;
-        this.ensureWired();
-        this.register().then(() => {
-          if (!this.closedIntentionally) this.onReconnectCb?.();
-        });
-        resolve();
+    this.ws.addEventListener("open", () => {
+      if (this.closedIntentionally) {
+        this.resolveOpen();
+        return;
+      }
+      const firstOpen = !this.everOpened;
+      this.everOpened = true;
+      this.reconnectAttempt = 0;
+      this.disconnectNotified = false;
+      this._wired = false;
+      this.ensureWired();
+      if (firstOpen) {
+        // First successful connection: nothing to re-register, pending calls send for themselves
+        this.resolveOpen();
+        this.onReconnectCb?.();
+        return;
+      }
+      this.register().then(() => {
+        if (!this.closedIntentionally) this.onReconnectCb?.();
       });
+      this.resolveOpen();
     });
     this.ws.addEventListener("close", () => this.handleClose());
     this.ws.addEventListener("error", () => this.handleClose());
