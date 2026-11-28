@@ -193,10 +193,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         if (!info) {
           // A new offer supersedes a previous attempt from the same peer that never connected
           const previous = this.pendingResponders.get(from);
-          if (previous) {
-            this.pendingResponders.delete(from);
-            try { previous.rtc.close(); } catch {}
-          }
+          if (previous) this.discardAttempt(previous);
           info = await this.createPeer(from, false);
           // Track the connection right away: it only enters `peers` once connected, and the
           // ICE candidates trickled by the offerer in the meantime must reach it.
@@ -259,6 +256,16 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     rtc.onconnectionstatechange = () => {
       if (this.disposed) return;
       if (rtc.connectionState === "connected") {
+        const current = this.currentConnection(info.id);
+        if (current && current !== info) {
+          if (current.joined) {
+            // Stale event: a newer connection to this peer is already established
+            try { rtc.close(); } catch {}
+            return;
+          }
+          // This connection recovered before the newer attempt completed: keep it, drop the attempt
+          this.discardAttempt(current);
+        }
         // avoid adding self
         if (info.id !== this.localId && !this.peers.get(info.id)?.joined) {
           // Add peer, elect host, then emit peerJoin to guarantee order hostChange -> peerJoin
@@ -270,6 +277,13 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           // No global offer anymore
         }
       } else if (rtc.connectionState === "disconnected" || rtc.connectionState === "failed" || rtc.connectionState === "closed") {
+        const current = this.currentConnection(info.id);
+        if (current && current !== info) {
+          // Stale event from a connection that has since been replaced (same peer id,
+          // new RTCPeerConnection): it must not remove the live one nor trigger an election.
+          if (rtc.connectionState !== "disconnected") { try { rtc.close(); } catch {} }
+          return;
+        }
         const wasPending = this.pendingInitiators.get(info.id) === info;
         if (wasPending) {
           const t = this.pendingTimeouts.get(info.id);
@@ -330,6 +344,23 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         else info.outboxReliable = [];
       }
     };
+  }
+
+  /** The connection currently tracked for a peer, whatever its stage (connected, answered, awaiting answer, answering). */
+  private currentConnection(id: PlayerId): PeerInfo | undefined {
+    return this.peers.get(id) ?? this.pendingResponders.get(id) ?? this.pendingInitiators.get(id);
+  }
+
+  /** Drop a connection attempt that never joined. No event is emitted. */
+  private discardAttempt(info: PeerInfo): void {
+    if (this.pendingInitiators.get(info.id) === info) {
+      const t = this.pendingTimeouts.get(info.id);
+      if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(info.id); }
+      this.pendingInitiators.delete(info.id);
+    }
+    if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
+    if (this.peers.get(info.id) === info) this.peers.delete(info.id);
+    try { info.rtc.close(); } catch {}
   }
 
   private createRTCPeerConnection(): RTCPeerConnection {
