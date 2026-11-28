@@ -1,13 +1,13 @@
-export * from "./types";
-export * from "./net/PeerManager";
-export * from "./net/WebSocketSignaling";
-export * from "./sync/StateManager";
-export * from "./sync/ConflictResolver";
-export * from "./events/EventBus";
-export * from "./overlay/PingOverlay";
-export * from "./game/GameLib";
-export * from "./game/MovementSystem";
-export * from "./voice/VoiceManager";
-export * from "./net/serialization";
+export * from "./types.js";
+export * from "./net/PeerManager.js";
+export * from "./net/WebSocketSignaling.js";
+export * from "./sync/StateManager.js";
+export * from "./sync/ConflictResolver.js";
+export * from "./events/EventBus.js";
+export * from "./overlay/PingOverlay.js";
+export * from "./game/GameLib.js";
+export * from "./game/MovementSystem.js";
+export * from "./voice/VoiceManager.js";
+export * from "./net/serialization.js";
 // new generic payload API types are exported via ./types
 

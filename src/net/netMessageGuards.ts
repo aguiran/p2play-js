@@ -1,4 +1,4 @@
-import type { NetMessage } from "../types";
+import type { NetMessage } from "../types.js";
 
 /**
  * Runtime guard for NetMessage envelopes (anti-spoofing / invalid message rejection).

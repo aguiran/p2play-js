@@ -1,5 +1,5 @@
-import { ConflictResolver } from "./ConflictResolver";
-import { getAtPath, setAtPath } from "./pathUtils";
+import { ConflictResolver } from "./ConflictResolver.js";
+import { getAtPath, setAtPath } from "./pathUtils.js";
 import {
   ConflictResolution,
   DebugOptions,
@@ -9,9 +9,9 @@ import {
   NetMessage,
   PlayerId,
   StateDelta,
-} from "../types";
-import { EventBus } from "../events/EventBus";
-import { isValidNetMessage } from "../net/netMessageGuards";
+} from "../types.js";
+import { EventBus } from "../events/EventBus.js";
+import { isValidNetMessage } from "../net/netMessageGuards.js";
 
 export class StateManager {
   private state: GlobalGameState;
@@ -50,6 +50,16 @@ export class StateManager {
   prepareForResync(): void {
     const localId = this.getLocalId();
     if (localId !== undefined) this.lastAppliedSeq.delete(localId);
+  }
+
+  /**
+   * Forget the last sequence number seen from a peer. Sequence numbers are only monotonic
+   * within one session of the sender: a peer that comes back under the same id (page reload,
+   * reconnection) starts again at 1, and its first messages would otherwise be dropped as
+   * "stale" until its counter caught up with the previous session.
+   */
+  resetPeerSequence(peerId: PlayerId): void {
+    this.lastAppliedSeq.delete(peerId);
   }
 
   /**

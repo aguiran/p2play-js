@@ -1,5 +1,5 @@
-import { EventBus } from "../events/EventBus";
-import { PlayerId } from "../types";
+import { EventBus } from "../events/EventBus.js";
+import { PlayerId } from "../types.js";
 
 export interface PingOverlayOptions {
   enabled?: boolean;

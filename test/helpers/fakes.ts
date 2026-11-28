@@ -156,8 +156,13 @@ export class FakeRTCPeerConnection {
   }
 
   async createAnswer(): Promise<RTCSessionDescriptionInit> { return { type: 'answer', sdp: this.buildSdp() }; }
-  async addIceCandidate(c: RTCIceCandidateInit): Promise<void> { this.addedIceCandidates.push(c); }
-  close() {}
+  async addIceCandidate(c: RTCIceCandidateInit): Promise<void> {
+    // Like real WebRTC: a candidate cannot be applied before the remote description
+    if (!this.remoteDescription) throw new Error('InvalidStateError: remote description is null');
+    this.addedIceCandidates.push(c);
+  }
+  closed = false;
+  close() { this.closed = true; }
 }
 
 export function createMockSignaling(localId: string) {

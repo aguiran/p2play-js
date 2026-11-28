@@ -60,6 +60,17 @@ function getRoom(roomId) {
   return room;
 }
 
+/**
+ * True when another socket of the room is still registered under this player id
+ * (same player in two tabs, or a reconnection that registered before the old socket closed).
+ */
+function isPlayerStillConnected(room, playerId) {
+  for (const peer of room.sockets) {
+    if (wsInfo.get(peer)?.playerId === playerId) return true;
+  }
+  return false;
+}
+
 function logRoomsSummary() {
   const summary = [...rooms.entries()].map(([rid, room]) => `${rid}(${room.sockets.size})`).join(', ') || 'none';
   console.log(`[rooms] ${summary}`);
@@ -186,7 +197,9 @@ wss.on('connection', (ws, req) => {
         const room = rooms.get(rid);
         if (room) {
           room.sockets.delete(ws);
-          if (info.playerId) room.roster.delete(info.playerId);
+          // The roster lists player ids, not sockets: keep the id while another socket still carries it,
+          // otherwise that player would be missing from every later roster although still connected.
+          if (info.playerId && !isPlayerStillConnected(room, info.playerId)) room.roster.delete(info.playerId);
           if (room.sockets.size === 0) {
             rooms.delete(rid);
             console.log(`[rooms] '${rid}' is now empty and removed`);

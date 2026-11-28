@@ -1,7 +1,7 @@
-import { EventBus } from "../events/EventBus";
-import { BACKPRESSURE_THRESHOLD_BYTES, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS } from "../defaults";
-import { BackpressureOptions, BackpressureStrategy, DebugOptions, NetMessage, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types";
-import { createSerializer, Serializer } from "./serialization";
+import { EventBus } from "../events/EventBus.js";
+import { BACKPRESSURE_THRESHOLD_BYTES, CONNECT_TIMEOUT_MS, OFFER_RETRY_DELAY_MS, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS } from "../defaults.js";
+import { BackpressureOptions, BackpressureStrategy, DebugOptions, NetMessage, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
+import { createSerializer, Serializer } from "./serialization.js";
 
 export interface SignalingAdapter {
   // Minimal adapter interface to exchange SDP and ICE via any channel (WS, REST, etc.)
@@ -58,7 +58,15 @@ export class PeerManager {
   private pingIntervalId?: ReturnType<typeof setInterval>;
   private localId: PlayerId;
   private pendingInitiators: Map<PlayerId, PeerInfo> = new Map();
+  /** Answering side: connections created from a remote offer that are not connected yet. */
+  private pendingResponders: Map<PlayerId, PeerInfo> = new Map();
   private pendingTimeouts: Map<PlayerId, ReturnType<typeof setTimeout>> = new Map();
+  /** Deadline for a negotiated connection (answer exchanged) to actually reach "connected". */
+  private connectTimeouts: Map<PlayerId, ReturnType<typeof setTimeout>> = new Map();
+  /** Scheduled re-offers towards roster peers whose connection attempt was dropped. */
+  private retryTimers: Map<PlayerId, ReturnType<typeof setTimeout>> = new Map();
+  /** Last roster received from signaling: the peers we are expected to be connected to. */
+  private lastRoster: Set<PlayerId> = new Set();
   private bufferedRemoteIce: Map<PlayerId, RTCIceCandidateInit[]> = new Map();
   private hostId?: PlayerId;
   private hostConfirmedWithPeers = false;
@@ -70,6 +78,8 @@ export class PeerManager {
   private maxPlayers?: number;
   private readonly pendingOfferTimeoutMs: number;
   private readonly pingIntervalMs: number;
+  private readonly connectTimeoutMs: number;
+  private readonly offerRetryDelayMs: number;
   private disposed = false;
   private mediaHooks: MediaNegotiationHooks = {};
 
@@ -85,6 +95,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   this.maxPlayers = maxPlayers;
   this.pendingOfferTimeoutMs = timing?.pendingOfferTimeoutMs ?? PENDING_OFFER_TIMEOUT_MS;
   this.pingIntervalMs = timing?.pingIntervalMs ?? PING_INTERVAL_MS;
+  this.connectTimeoutMs = timing?.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+  this.offerRetryDelayMs = timing?.offerRetryDelayMs ?? OFFER_RETRY_DELAY_MS;
   }
 
   getPeerIds(): PlayerId[] {
@@ -107,14 +119,27 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     this.signaling.onRoster((roster) => {
       if (this.disposed) return;
       const rosterSet = new Set(roster);
+      this.lastRoster = rosterSet;
+      // Forget timers of peers no longer in roster
+      for (const pid of [...this.connectTimeouts.keys()]) {
+        if (!rosterSet.has(pid)) this.clearConnectTimeout(pid);
+      }
+      for (const [pid, t] of [...this.retryTimers.entries()]) {
+        if (!rosterSet.has(pid)) { clearTimeout(t); this.retryTimers.delete(pid); }
+      }
       // Remove peers no longer in roster
+      let removedPeers = false;
       for (const [pid, info] of [...this.peers.entries()]) {
         if (!rosterSet.has(pid)) {
           try { info.rtc.close(); } catch {}
           this.peers.delete(pid);
+          removedPeers = true;
           if (info.joined) this.bus.emit("peerLeave", pid);
         }
       }
+      // Closing a connection locally fires no connectionstatechange: re-elect here,
+      // otherwise a host that left through the roster would stay host forever.
+      if (removedPeers) this.electHost();
       // Cleanup pendingInitiators no longer in roster
       for (const [targetId, info] of [...this.pendingInitiators.entries()]) {
         if (!rosterSet.has(targetId)) {
@@ -122,6 +147,13 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(targetId); }
           try { info.rtc.close(); } catch {}
           this.pendingInitiators.delete(targetId);
+        }
+      }
+      // Cleanup answering-side connections of peers no longer in roster
+      for (const [fromId, info] of [...this.pendingResponders.entries()]) {
+        if (!rosterSet.has(fromId)) {
+          try { info.rtc.close(); } catch {}
+          this.pendingResponders.delete(fromId);
         }
       }
       // Initiate or re-initiate towards peers present in roster but missing or inactive
@@ -153,12 +185,14 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(from); }
           this.pendingInitiators.delete(from);
           this.peers.set(from, info);
-          this.flushBufferedIce(from, info);
+          // Answered, but not connected yet: ICE may still never complete
+          this.startConnectTimeout(info);
           this.electHost();
         }
         if (!info) return; // stray answer
         if (info.rtc.signalingState !== "have-local-offer") return;
         await info.rtc.setRemoteDescription(desc);
+        // Candidates received before the answer can only be applied once the remote description is set
         this.flushBufferedIce(from, info);
         if (info.negotiating) this.settleNegotiation(info);
       } else if (desc.type === "offer") {
@@ -169,15 +203,22 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           await this.handleRenegotiationOffer(info, desc, from);
           return;
         }
-        // Capacity check: ignore offers if at capacity
-        if (this.getInUseRemoteSlots() >= this.getMaxRemotePeers()) {
+        // Capacity check: ignore offers if at capacity (a pending attempt from the same peer is about to be replaced, so it does not count)
+        const replacedSlots = !info && this.pendingResponders.has(from) ? 1 : 0;
+        if (this.getInUseRemoteSlots() - replacedSlots >= this.getMaxRemotePeers()) {
           if (this.maxPlayers) this.bus.emit("maxCapacityReached", this.maxPlayers);
           return;
         }
         if (info?.rtc.connectionState === "connecting") return;
         if (!info) {
+          // A new offer supersedes a previous attempt from the same peer that never connected
+          const previous = this.pendingResponders.get(from);
+          if (previous) this.discardAttempt(previous);
           info = await this.createPeer(from, false);
-          this.flushBufferedIce(from, info);
+          // Track the connection right away: it only enters `peers` once connected, and the
+          // ICE candidates trickled by the offerer in the meantime must reach it.
+          this.pendingResponders.set(from, info);
+          this.startConnectTimeout(info);
           this.electHost();
         }
         if (info.rtc.signalingState !== "stable") return;
@@ -192,7 +233,9 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     this.signaling.onIceCandidate(async (candidate, from) => {
       if (this.disposed) return;
       if (from === this.localId) return; // ignore own
-      const info = this.peers.get(from);
+      // The connection may not be in `peers` yet: offers awaiting an answer and
+      // answering-side connections not connected yet must receive candidates too.
+      const info = this.peers.get(from) ?? this.pendingResponders.get(from) ?? this.pendingInitiators.get(from);
       if (info) {
         if (!info.rtc.remoteDescription) {
           // buffer until we have remote description
@@ -234,22 +277,43 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     rtc.onconnectionstatechange = () => {
       if (this.disposed) return;
       if (rtc.connectionState === "connected") {
+        const current = this.currentConnection(info.id);
+        if (current && current !== info) {
+          if (current.joined) {
+            // Stale event: a newer connection to this peer is already established
+            try { rtc.close(); } catch {}
+            return;
+          }
+          // This connection recovered before the newer attempt completed: keep it, drop the attempt
+          this.discardAttempt(current);
+        }
         // avoid adding self
         if (info.id !== this.localId && !this.peers.get(info.id)?.joined) {
           // Add peer, elect host, then emit peerJoin to guarantee order hostChange -> peerJoin
           info.joined = true;
+          this.clearConnectTimeout(info.id);
+          if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
           this.peers.set(info.id, info);
           this.electHost();
           this.bus.emit("peerJoin", info.id);
           // No global offer anymore
         }
       } else if (rtc.connectionState === "disconnected" || rtc.connectionState === "failed" || rtc.connectionState === "closed") {
+        const current = this.currentConnection(info.id);
+        if (current && current !== info) {
+          // Stale event from a connection that has since been replaced (same peer id,
+          // new RTCPeerConnection): it must not remove the live one nor trigger an election.
+          if (rtc.connectionState !== "disconnected") { try { rtc.close(); } catch {} }
+          return;
+        }
         const wasPending = this.pendingInitiators.get(info.id) === info;
         if (wasPending) {
           const t = this.pendingTimeouts.get(info.id);
           if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(info.id); }
           this.pendingInitiators.delete(info.id);
         }
+        if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
+        this.clearConnectTimeout(info.id);
         const existed = this.peers.delete(info.id);
         if (existed && info.joined) {
           info.joined = false;
@@ -259,6 +323,12 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         if (this.hostId === info.id) {
           this.hostId = undefined;
           this.electHost();
+        }
+        if (rtc.connectionState !== "disconnected") {
+          // "disconnected" may still recover on its own; "failed"/"closed" will not:
+          // release the connection and, if the roster still lists the peer, offer again.
+          try { rtc.close(); } catch {}
+          this.scheduleOfferRetry(info.id);
         }
       }
     };
@@ -305,6 +375,78 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     };
   }
 
+  /** The connection currently tracked for a peer, whatever its stage (connected, answered, awaiting answer, answering). */
+  private currentConnection(id: PlayerId): PeerInfo | undefined {
+    return this.peers.get(id) ?? this.pendingResponders.get(id) ?? this.pendingInitiators.get(id);
+  }
+
+  /** Drop a connection attempt that never joined. No event is emitted. */
+  private discardAttempt(info: PeerInfo): void {
+    if (this.pendingInitiators.get(info.id) === info) {
+      clearTimeout(this.pendingTimeouts.get(info.id));
+      this.pendingTimeouts.delete(info.id);
+      this.pendingInitiators.delete(info.id);
+    }
+    if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
+    if (this.peers.get(info.id) === info) this.peers.delete(info.id);
+    this.clearConnectTimeout(info.id);
+    try { info.rtc.close(); } catch {}
+  }
+
+  private clearConnectTimeout(id: PlayerId): void {
+    const t = this.connectTimeouts.get(id);
+    if (t !== undefined) { clearTimeout(t); this.connectTimeouts.delete(id); }
+  }
+
+  /**
+   * A negotiated connection (offer and answer exchanged) can still stay "new"/"connecting"
+   * forever when ICE never completes. Give it a deadline so the attempt is dropped and,
+   * on the offering side, retried instead of blocking any new offer to that peer.
+   */
+  private startConnectTimeout(info: PeerInfo): void {
+    this.clearConnectTimeout(info.id);
+    const timeoutId = setTimeout(() => {
+      this.connectTimeouts.delete(info.id);
+      if (this.currentConnection(info.id) !== info || info.joined) return;
+      if (this.debug.enabled) console.debug("[p2play] connection timeout:", info.id);
+      this.discardAttempt(info);
+      this.electHost();
+      this.scheduleOfferRetry(info.id);
+    }, this.connectTimeoutMs);
+    this.connectTimeouts.set(info.id, timeoutId);
+  }
+
+  /** True when the roster lists this peer, we are the side that initiates, and nothing is in progress. */
+  private shouldInitiateTo(targetId: PlayerId): boolean {
+    return this.lastRoster.has(targetId)
+      && this.comparePlayerIds(this.localId, targetId) < 0
+      && !this.currentConnection(targetId);
+  }
+
+  /**
+   * A dropped attempt (offer unanswered, connection never established or failed) is offered
+   * again after a short delay for as long as the roster lists the peer: the roster handler
+   * alone only runs when the roster changes.
+   */
+  private scheduleOfferRetry(targetId: PlayerId): void {
+    if (this.retryTimers.has(targetId) || !this.shouldInitiateTo(targetId)) return;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(targetId);
+      if (!this.shouldInitiateTo(targetId)) return;
+      if (this.getInUseRemoteSlots() >= this.getMaxRemotePeers()) return;
+      if (this.debug.enabled) console.debug("[p2play] retrying offer:", targetId);
+      this.createOfferTo(targetId).catch(() => {});
+    }, this.offerRetryDelayMs);
+    this.retryTimers.set(targetId, timer);
+  }
+
+  private clearEstablishmentTimers(): void {
+    for (const t of this.connectTimeouts.values()) clearTimeout(t);
+    this.connectTimeouts.clear();
+    for (const t of this.retryTimers.values()) clearTimeout(t);
+    this.retryTimers.clear();
+  }
+
   private createRTCPeerConnection(): RTCPeerConnection {
     const iceServers = this.customIceServers ?? [{ urls: ["stun:stun.l.google.com:19302"] }];
     return new RTCPeerConnection({ iceServers });
@@ -327,6 +469,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         this.pendingInitiators.delete(targetId);
         try { info.rtc.close(); } catch {}
         if (this.debug.enabled) console.debug("[p2play] pending offer timeout:", targetId);
+        // The offer (or its answer) was lost: try again while the roster still lists the peer
+        this.scheduleOfferRetry(targetId);
       }
     }, this.pendingOfferTimeoutMs);
     this.pendingTimeouts.set(targetId, timeoutId);
@@ -460,9 +604,16 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     if (this.disposed) return;
     for (const t of this.pendingTimeouts.values()) clearTimeout(t);
     this.pendingTimeouts.clear();
+    this.clearEstablishmentTimers();
+    // The roster is unknown until signaling is back
+    this.lastRoster = new Set();
     for (const [pid, info] of [...this.pendingInitiators.entries()]) {
       try { info.rtc.close(); } catch {}
       this.pendingInitiators.delete(pid);
+    }
+    for (const [pid, info] of [...this.pendingResponders.entries()]) {
+      try { info.rtc.close(); } catch {}
+      this.pendingResponders.delete(pid);
     }
     for (const [pid, info] of [...this.peers.entries()]) {
       try { info.rtc.close(); } catch {}
@@ -528,6 +679,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     }
     for (const t of this.pendingTimeouts.values()) clearTimeout(t);
     this.pendingTimeouts.clear();
+    this.clearEstablishmentTimers();
     for (const info of this.peers.values()) {
       try { info.rtc.close(); } catch {}
     }
@@ -536,6 +688,10 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       try { info.rtc.close(); } catch {}
     }
     this.pendingInitiators.clear();
+    for (const info of this.pendingResponders.values()) {
+      try { info.rtc.close(); } catch {}
+    }
+    this.pendingResponders.clear();
     this.bufferedRemoteIce.clear();
     this.hostId = undefined;
     this.hostConfirmedWithPeers = false;
@@ -644,8 +800,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   }
 
   private getInUseRemoteSlots(): number {
-    // Count connected peers plus pending initiators to avoid overshooting capacity
-    return this.peers.size + this.pendingInitiators.size;
+    // Count connected peers plus pending attempts (both sides) to avoid overshooting capacity
+    return this.peers.size + this.pendingInitiators.size + this.pendingResponders.size;
   }
 }
 

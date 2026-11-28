@@ -1,4 +1,4 @@
-import { EventHandlerMap, EventName } from "../types";
+import { EventHandlerMap, EventName } from "../types.js";
 
 type Listener<N extends EventName> = EventHandlerMap[N];
 

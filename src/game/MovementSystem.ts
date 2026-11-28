@@ -1,5 +1,5 @@
-import { EventBus } from "../events/EventBus";
-import { GlobalGameState, MovementOptions, PlayerId } from "../types";
+import { EventBus } from "../events/EventBus.js";
+import { GlobalGameState, MovementOptions, PlayerId } from "../types.js";
 
 export class MovementSystem {
   private cfg: Required<MovementOptions>;
