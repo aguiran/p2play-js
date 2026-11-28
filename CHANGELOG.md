@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Everything below is opt-in: defaults and existing behaviour are unchanged, except for the fix listed first.
+
+### Fixed
+- **Reliable messages dropped when overtaken by unreliable ones.** A sender's sequence counter is shared by both DataChannels and receivers dropped anything not newer than the last sequence seen. A reliable message that was retransmitted (packet loss) or delayed arrived after a later unreliable one (moves, payloads sent with `unreliable: true`) and was discarded. The sequence filter now only applies to messages that did not arrive on the reliable channel, which is ordered and exactly-once by itself.
+
+### Added
+- **Binary messages:** `sendBinary(to, data, channel?, options?)`, `broadcastBinary(data, channel?, options?)` and the `binaryPayload` event carry raw bytes without JSON or base64 (`{ unreliable: true }` for the unreliable channel).
+- **Flow control on the reliable channel:** a per-peer send queue respects `bufferedAmount` (water marks) and the maximum message size (large messages are split and reassembled). `sendReliable(to, payload, channel?)` / `broadcastReliable(payload, channel?)` return a promise resolved once the message has been handed to the DataChannel; `getSendBacklog(peerId)` reports what is still waiting. `flowControl: { reliable: true }` routes every reliable game message through the queue (`highWaterMarkBytes`, `lowWaterMarkBytes`, `maxMessageBytes`, `maxReassembledBytes`).
+- **File / blob transfers:** `multiplayer.transfers.send(to, data, { id?, name?, type?, meta? })` with `offer`, `progress`, `complete` and `error` events, cancellation, accept/reject by the receiver (`transfers: { autoAccept: false }`), and resume of an interrupted transfer from the bytes already received, including from another sender offering the same `id`.
+- **Movement options:** `worldBox` (bounds that can be centred or negative, per axis, optionally per player), `groundAxes: "xz"`, `remoteMotion: "smooth"` with `smoothingTimeMs` and `snapDistance`.
+- **Collision options:** `movement.collision` with `mode` (`"push"` default, `"slide"`, `"off"`), `verticalTolerance`, `filter` and `validatePosition`; exported helper `slideAgainstCircles`.
+- **Introspection:** `roster` event, `getRoster()`, `getPeerIds()`, `getPeerConnectionStatus(peerId)`.
+- `netMessage` listeners receive an optional second argument (`{ reliable }`); `StateManager.handleNetMessage` accepts it too.
+- `PeerManager`: `sendQueued`, `sendMessageQueued`, `sendBinary`, `broadcastBinary`, `getReliableBacklog`, `getMaxMessageBytes`, `registerFrameHandler`, `getConnectedPeerIds`, `getRoster`, `getConnectionStatus`; optional ninth constructor argument `flowControl`.
+
+### Compatibility
+- Binary messages, fragments and transfers use binary frames that peers running an older version ignore: use these features only when every player runs a version that has them.
+
 ## [0.3.1] - 2026-11-28
 
 ### Fixed

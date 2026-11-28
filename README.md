@@ -111,6 +111,7 @@ multiplayer.setStateAndBroadcast("playerA", [
 
 - WebRTC DataChannels (P2P) synchronization + WebSocket signaling (rooms)
 - **Dual DataChannels per peer**: automatic routing between a fast unreliable channel (move/ping) and a reliable channel (inventory, transfers, state sync, payloads)
+- **Binary messages, flow control and file transfers**: raw bytes without base64, a send queue that respects `bufferedAmount` and the maximum message size, and resumable transfers with progress
 - **Selective peer voice** (since `v0.3.0`): bidirectional (`talk`) or one-way (`listen`) audio per peer pair, negotiated on the existing peer connections — no extra mesh, no SFU, no signaling protocol change
 - Global shared state: players, inventories, objects, tick. `getState()` returns a deep copy so mutations do not affect internal state; use `broadcastMove()`, `setStateAndBroadcast()`, etc. to mutate and sync.
 - Sync strategies: the library handles both full snapshots (`state_full`) and delta updates (`state_delta`). Your app decides when to send each via `broadcastFullState()` or `broadcastDelta()`.
@@ -143,6 +144,123 @@ multiplayer.sendPayload("playerA", "playerB", data, "channel", { unreliable: tru
 ```
 
 `broadcastMove` always uses unreliable (by design). `broadcastFullState` and `broadcastDelta` always use reliable (critical data).
+
+### Binary messages
+
+`sendBinary` / `broadcastBinary` send raw bytes (an `ArrayBuffer` or any typed array / `DataView`) without JSON or base64. Receivers get a `binaryPayload` event with an `ArrayBuffer` and the optional channel name. Like the other broadcasts, the local sender receives the event too.
+
+```ts
+multiplayer.on("binaryPayload", (from, data, channel) => {
+  if (channel === "texture") useBytes(new Uint8Array(data));
+});
+
+await multiplayer.sendBinary("playerB", bytes, "texture");        // reliable, any size
+await multiplayer.broadcastBinary(positionBytes, "pos", { unreliable: true }); // one message, may be lost
+```
+
+Reliable binary messages go through the flow-controlled queue described below; `{ unreliable: true }` sends immediately on the unreliable channel and requires the data to fit in a single message. Peers running a version older than this feature ignore binary messages.
+
+### Flow control on the reliable channel
+
+`RTCDataChannel.send()` buffers without limit: handing it megabytes at once saturates the channel and delays everything sent afterwards. The library keeps a send queue per peer for the reliable channel:
+
+- data is only handed to the DataChannel while `bufferedAmount` is under a high water mark, and resumes when it drains (`bufferedamountlow`);
+- messages larger than the maximum message size are split and reassembled by the receiver;
+- game messages always go before bulk data (file transfers), which only uses the channel under a low water mark.
+
+The queue is used by `sendReliable`, `broadcastReliable`, `sendBinary`, `broadcastBinary` and transfers. Those methods return a promise that resolves once the message has been handed to the DataChannel, and rejects if the peer leaves first:
+
+```ts
+await multiplayer.sendReliable("playerB", bigLevelDescription, "level"); // received as sharedPayload
+multiplayer.getSendBacklog("playerB"); // bytes still waiting (queue + DataChannel buffer)
+```
+
+Existing methods (`sendPayload`, `broadcastPayload`, state and inventory messages) are unchanged by default: they are handed to the DataChannel immediately. To route them through the queue as well, opt in:
+
+```ts
+const multiplayer = new P2PGameLibrary({
+  signaling,
+  flowControl: {
+    reliable: true,              // default false
+    highWaterMarkBytes: 1048576, // default 1 MiB
+    lowWaterMarkBytes: 262144,   // default 256 KiB (bulk data)
+    maxMessageBytes: 65536,      // default 64 KiB, capped by what the connection reports
+    maxReassembledBytes: 16777216, // default 16 MiB: larger incoming messages are dropped
+  },
+});
+```
+
+### File and blob transfers
+
+`multiplayer.transfers` sends a `Blob`/`File`, an `ArrayBuffer` or a typed array to one peer, as raw binary chunks in the bulk lane of the queue: a large transfer neither saturates the channel nor blocks game messages.
+
+```ts
+// Sender
+const transfer = multiplayer.transfers.send("playerB", file, {
+  id: contentHash,          // optional; identifies the content for resuming
+  name: file.name,
+  meta: { scenario: "manor" },
+});
+multiplayer.transfers.on("progress", (p) => console.log(p.direction, p.transferredBytes, "/", p.size));
+await transfer.done;        // resolves when the receiver has every byte; transfer.cancel() aborts
+
+// Receiver
+multiplayer.transfers.on("complete", (t) => {
+  if (t.direction === "receive") save(t.name, t.data); // Uint8Array
+});
+multiplayer.transfers.on("error", (e) => console.warn(e.id, e.reason, e.transferredBytes));
+```
+
+By default incoming transfers are accepted automatically. To decide (for example when the content may already be cached), disable it and answer the `offer` event:
+
+```ts
+const multiplayer = new P2PGameLibrary({ signaling, transfers: { autoAccept: false } });
+multiplayer.transfers.on("offer", (offer) => {
+  if (cache.has(offer.id)) offer.reject("already-have");
+  else offer.accept();
+});
+```
+
+**Resume.** When a transfer is interrupted (the sender leaves, the channel fails), the receiver keeps the bytes it has (`keepPartialMs`, 5 minutes by default). When the same `id` with the same size is offered again — by the same peer after it reconnects, or by another peer such as a new host — the receiver asks only for the missing part (`offer.receivedBytes` tells how much it already has). Use a stable `id` (a content hash) to benefit from it. `transfers.discard(id)` frees kept bytes.
+
+Options: `autoAccept` (default `true`), `maxSizeBytes` (default 64 MiB; received data is held in memory), `chunkBytes`, `offerTimeoutMs` (default 30 s), `keepPartialMs`.
+
+### Movement options
+
+`tick()` runs the built-in movement helpers on `state.players`. The defaults are unchanged; the following options are opt-in.
+
+```ts
+const multiplayer = new P2PGameLibrary({
+  signaling,
+  movement: {
+    // World bounds that can be centred on 0 or negative; an axis without bounds is free.
+    // A function gives a box per player (e.g. the room the player is in).
+    worldBox: { minX: -12, maxX: 12, minZ: -8, maxZ: 8 },
+    // Players walk on x/z, y is the vertical axis
+    groundAxes: "xz",
+    // Remote players glide towards the received position instead of jumping to it
+    remoteMotion: "smooth",
+    smoothingTimeMs: 100,   // time constant of the glide
+    extrapolationMs: 250,   // how long a late update is prolonged along the velocity
+    snapDistance: 3,        // beyond this, jump (teleport, room change)
+    maxSpeed: 8,
+    playerRadius: 0.3,
+    collision: {
+      mode: "slide",        // "push" (default) | "slide" | "off"
+      verticalTolerance: 1, // players on another floor do not collide
+      filter: (local, other) => roomOf(local.id) === roomOf(other.id),
+      // Check the corrected position against your own level (walls, floors)
+      validatePosition: (candidate, { previous }) => (level.isWalkable(candidate) ? candidate : false),
+    },
+  },
+});
+```
+
+- `worldBox` takes precedence over `worldBounds` (whose box starts at 0) and `ignoreWorldBounds`.
+- With `remoteMotion: "smooth"`, `getState().players[id].position` is the displayed (smoothed) position of remote players; the `playerMove` event still carries the position as received. The local player is never moved by the smoothing.
+- Collision `mode: "slide"` stops the local player at the edge of another player's disc in the ground plane and lets it slide along it; it does not eject a player that already overlaps another one, and keeps it in place rather than squeezing it between two players. Only the local player is ever moved.
+- `validatePosition` is called only when a collision moved the local player. Return another position, `false` to send the player back to where it was before the move, or nothing to accept.
+- `slideAgainstCircles(previous, wanted, others, radius)` is exported for applications that run their own movement loop.
 
 ### Selective peer voice (talk / listen)
 
@@ -435,6 +553,7 @@ Since `v0.2.1`, mutation events fire on the sender and on receiving peers (the s
 | inventoryUpdate  | (playerId, items)                                  | Inventory updated (sender + receivers) |
 | objectTransfer   | (from, to, item)                                   | Object transferred (sender + receivers) |
 | sharedPayload    | (from, payload, channel?)                          | Generic payload (sender for `broadcastPayload`; receiver for `sendPayload`; local emit for self-targeted `sendPayload`) |
+| binaryPayload    | (from, data, channel?)                             | Raw bytes (`ArrayBuffer`) sent with `sendBinary` / `broadcastBinary` |
 | stateSync        | (state)                                            | Full snapshot applied (sender + receivers) |
 | stateDelta       | (delta)                                            | State delta applied (sender + receivers) |
 | peerJoin         | (playerId)                                         | Peer connected           |
@@ -442,8 +561,24 @@ Since `v0.2.1`, mutation events fire on the sender and on receiving peers (the s
 | hostChange       | (hostId)                                           | New host                 |
 | ping             | (playerId, ms)                                     | RTT to peer              |
 | maxCapacityReached | (maxPlayers)                                     | Capacity reached; new connections refused |
+| roster           | (playerIds)                                        | List of players in the room, as sent by the signaling server |
 
-Voice events live on a dedicated emitter (`multiplayer.voice.on(...)`): `remoteStream`, `remoteStreamRemoved`, `state`, `error` — see "Selective peer voice" above.
+Voice events live on a dedicated emitter (`multiplayer.voice.on(...)`): `remoteStream`, `remoteStreamRemoved`, `state`, `error` — see "Selective peer voice" above. Transfer events live on `multiplayer.transfers.on(...)`: `offer`, `progress`, `complete`, `error`.
+
+### Room and connection introspection
+
+- `getRoster()`: players in the room according to the signaling server (last roster received).
+- `getPeerIds()`: players the local player is directly connected to.
+- `getPeerConnectionStatus(peerId)`: `"connected"`, `"connecting"` or `"none"`.
+- `getHostId()`: current host.
+
+Comparing the two lists tells "alone in the room" from "others are here but not connected yet". A newcomer refused by a full room gets no `maxCapacityReached` when nobody offers to it; it can detect the situation itself:
+
+```ts
+multiplayer.on("roster", (roster) => {
+  if (roster.length > maxPlayers && multiplayer.getPeerIds().length === 0) showRoomFull();
+});
+```
 
 ### Lifecycle & presence
 
@@ -455,7 +590,7 @@ Voice events live on a dedicated emitter (`multiplayer.voice.on(...)`): `remoteS
 
 - Prefer deltas, use occasional full snapshots (join/migration, catch‑up): practically “hybrid”.
 - Limit update frequency (tick) and consider batching deltas.
-- Monitor `RTCDataChannel.bufferedAmount` to avoid bursts saturating the channel.
+- Large or bursty reliable traffic: use `sendReliable` / transfers, or enable `flowControl.reliable`, so the library watches `bufferedAmount` for you (see "Flow control on the reliable channel").
 
 ### Shared payloads
 
