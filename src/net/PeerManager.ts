@@ -1,5 +1,5 @@
 import { EventBus } from "../events/EventBus.js";
-import { BACKPRESSURE_THRESHOLD_BYTES, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS } from "../defaults.js";
+import { BACKPRESSURE_THRESHOLD_BYTES, CONNECT_TIMEOUT_MS, OFFER_RETRY_DELAY_MS, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS } from "../defaults.js";
 import { BackpressureOptions, BackpressureStrategy, DebugOptions, NetMessage, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
 import { createSerializer, Serializer } from "./serialization.js";
 
@@ -61,6 +61,12 @@ export class PeerManager {
   /** Answering side: connections created from a remote offer that are not connected yet. */
   private pendingResponders: Map<PlayerId, PeerInfo> = new Map();
   private pendingTimeouts: Map<PlayerId, ReturnType<typeof setTimeout>> = new Map();
+  /** Deadline for a negotiated connection (answer exchanged) to actually reach "connected". */
+  private connectTimeouts: Map<PlayerId, ReturnType<typeof setTimeout>> = new Map();
+  /** Scheduled re-offers towards roster peers whose connection attempt was dropped. */
+  private retryTimers: Map<PlayerId, ReturnType<typeof setTimeout>> = new Map();
+  /** Last roster received from signaling: the peers we are expected to be connected to. */
+  private lastRoster: Set<PlayerId> = new Set();
   private bufferedRemoteIce: Map<PlayerId, RTCIceCandidateInit[]> = new Map();
   private hostId?: PlayerId;
   private hostConfirmedWithPeers = false;
@@ -72,6 +78,8 @@ export class PeerManager {
   private maxPlayers?: number;
   private readonly pendingOfferTimeoutMs: number;
   private readonly pingIntervalMs: number;
+  private readonly connectTimeoutMs: number;
+  private readonly offerRetryDelayMs: number;
   private disposed = false;
   private mediaHooks: MediaNegotiationHooks = {};
 
@@ -87,6 +95,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   this.maxPlayers = maxPlayers;
   this.pendingOfferTimeoutMs = timing?.pendingOfferTimeoutMs ?? PENDING_OFFER_TIMEOUT_MS;
   this.pingIntervalMs = timing?.pingIntervalMs ?? PING_INTERVAL_MS;
+  this.connectTimeoutMs = timing?.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+  this.offerRetryDelayMs = timing?.offerRetryDelayMs ?? OFFER_RETRY_DELAY_MS;
   }
 
   getPeerIds(): PlayerId[] {
@@ -109,6 +119,14 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     this.signaling.onRoster((roster) => {
       if (this.disposed) return;
       const rosterSet = new Set(roster);
+      this.lastRoster = rosterSet;
+      // Forget timers of peers no longer in roster
+      for (const pid of [...this.connectTimeouts.keys()]) {
+        if (!rosterSet.has(pid)) this.clearConnectTimeout(pid);
+      }
+      for (const [pid, t] of [...this.retryTimers.entries()]) {
+        if (!rosterSet.has(pid)) { clearTimeout(t); this.retryTimers.delete(pid); }
+      }
       // Remove peers no longer in roster
       let removedPeers = false;
       for (const [pid, info] of [...this.peers.entries()]) {
@@ -167,6 +185,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(from); }
           this.pendingInitiators.delete(from);
           this.peers.set(from, info);
+          // Answered, but not connected yet: ICE may still never complete
+          this.startConnectTimeout(info);
           this.electHost();
         }
         if (!info) return; // stray answer
@@ -198,6 +218,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           // Track the connection right away: it only enters `peers` once connected, and the
           // ICE candidates trickled by the offerer in the meantime must reach it.
           this.pendingResponders.set(from, info);
+          this.startConnectTimeout(info);
           this.electHost();
         }
         if (info.rtc.signalingState !== "stable") return;
@@ -270,6 +291,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         if (info.id !== this.localId && !this.peers.get(info.id)?.joined) {
           // Add peer, elect host, then emit peerJoin to guarantee order hostChange -> peerJoin
           info.joined = true;
+          this.clearConnectTimeout(info.id);
           if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
           this.peers.set(info.id, info);
           this.electHost();
@@ -291,6 +313,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           this.pendingInitiators.delete(info.id);
         }
         if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
+        this.clearConnectTimeout(info.id);
         const existed = this.peers.delete(info.id);
         if (existed && info.joined) {
           info.joined = false;
@@ -300,6 +323,12 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         if (this.hostId === info.id) {
           this.hostId = undefined;
           this.electHost();
+        }
+        if (rtc.connectionState !== "disconnected") {
+          // "disconnected" may still recover on its own; "failed"/"closed" will not:
+          // release the connection and, if the roster still lists the peer, offer again.
+          try { rtc.close(); } catch {}
+          this.scheduleOfferRetry(info.id);
         }
       }
     };
@@ -354,13 +383,68 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   /** Drop a connection attempt that never joined. No event is emitted. */
   private discardAttempt(info: PeerInfo): void {
     if (this.pendingInitiators.get(info.id) === info) {
-      const t = this.pendingTimeouts.get(info.id);
-      if (t !== undefined) { clearTimeout(t); this.pendingTimeouts.delete(info.id); }
+      clearTimeout(this.pendingTimeouts.get(info.id));
+      this.pendingTimeouts.delete(info.id);
       this.pendingInitiators.delete(info.id);
     }
     if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
     if (this.peers.get(info.id) === info) this.peers.delete(info.id);
+    this.clearConnectTimeout(info.id);
     try { info.rtc.close(); } catch {}
+  }
+
+  private clearConnectTimeout(id: PlayerId): void {
+    const t = this.connectTimeouts.get(id);
+    if (t !== undefined) { clearTimeout(t); this.connectTimeouts.delete(id); }
+  }
+
+  /**
+   * A negotiated connection (offer and answer exchanged) can still stay "new"/"connecting"
+   * forever when ICE never completes. Give it a deadline so the attempt is dropped and,
+   * on the offering side, retried instead of blocking any new offer to that peer.
+   */
+  private startConnectTimeout(info: PeerInfo): void {
+    this.clearConnectTimeout(info.id);
+    const timeoutId = setTimeout(() => {
+      this.connectTimeouts.delete(info.id);
+      if (this.currentConnection(info.id) !== info || info.joined) return;
+      if (this.debug.enabled) console.debug("[p2play] connection timeout:", info.id);
+      this.discardAttempt(info);
+      this.electHost();
+      this.scheduleOfferRetry(info.id);
+    }, this.connectTimeoutMs);
+    this.connectTimeouts.set(info.id, timeoutId);
+  }
+
+  /** True when the roster lists this peer, we are the side that initiates, and nothing is in progress. */
+  private shouldInitiateTo(targetId: PlayerId): boolean {
+    return this.lastRoster.has(targetId)
+      && this.comparePlayerIds(this.localId, targetId) < 0
+      && !this.currentConnection(targetId);
+  }
+
+  /**
+   * A dropped attempt (offer unanswered, connection never established or failed) is offered
+   * again after a short delay for as long as the roster lists the peer: the roster handler
+   * alone only runs when the roster changes.
+   */
+  private scheduleOfferRetry(targetId: PlayerId): void {
+    if (this.retryTimers.has(targetId) || !this.shouldInitiateTo(targetId)) return;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(targetId);
+      if (!this.shouldInitiateTo(targetId)) return;
+      if (this.getInUseRemoteSlots() >= this.getMaxRemotePeers()) return;
+      if (this.debug.enabled) console.debug("[p2play] retrying offer:", targetId);
+      this.createOfferTo(targetId).catch(() => {});
+    }, this.offerRetryDelayMs);
+    this.retryTimers.set(targetId, timer);
+  }
+
+  private clearEstablishmentTimers(): void {
+    for (const t of this.connectTimeouts.values()) clearTimeout(t);
+    this.connectTimeouts.clear();
+    for (const t of this.retryTimers.values()) clearTimeout(t);
+    this.retryTimers.clear();
   }
 
   private createRTCPeerConnection(): RTCPeerConnection {
@@ -385,6 +469,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         this.pendingInitiators.delete(targetId);
         try { info.rtc.close(); } catch {}
         if (this.debug.enabled) console.debug("[p2play] pending offer timeout:", targetId);
+        // The offer (or its answer) was lost: try again while the roster still lists the peer
+        this.scheduleOfferRetry(targetId);
       }
     }, this.pendingOfferTimeoutMs);
     this.pendingTimeouts.set(targetId, timeoutId);
@@ -518,6 +604,9 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     if (this.disposed) return;
     for (const t of this.pendingTimeouts.values()) clearTimeout(t);
     this.pendingTimeouts.clear();
+    this.clearEstablishmentTimers();
+    // The roster is unknown until signaling is back
+    this.lastRoster = new Set();
     for (const [pid, info] of [...this.pendingInitiators.entries()]) {
       try { info.rtc.close(); } catch {}
       this.pendingInitiators.delete(pid);
@@ -590,6 +679,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     }
     for (const t of this.pendingTimeouts.values()) clearTimeout(t);
     this.pendingTimeouts.clear();
+    this.clearEstablishmentTimers();
     for (const info of this.peers.values()) {
       try { info.rtc.close(); } catch {}
     }

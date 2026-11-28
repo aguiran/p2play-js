@@ -51,10 +51,20 @@ export interface BackpressureOptions {
  * P2P timing overrides. Use positive values.
  */
 export interface PeerTimingOptions {
-  /** Timeout for pending WebRTC offer (ms). Default: 30000. */
+  /** Timeout for pending WebRTC offer (ms). Past it the offer is dropped, then sent again while the roster still lists the peer. Default: 30000. */
   pendingOfferTimeoutMs?: number;
   /** Interval between P2P ping messages (ms). Default: 2000. */
   pingIntervalMs?: number;
+  /**
+   * Deadline (ms) for a connection whose offer has been answered to actually reach "connected".
+   * Past it the attempt is dropped (and offered again by the initiating side). Default: 30000.
+   */
+  connectTimeoutMs?: number;
+  /**
+   * Delay (ms) before offering again to a roster peer whose attempt was dropped
+   * (unanswered offer, connection timeout or failure). Default: 1000.
+   */
+  offerRetryDelayMs?: number;
 }
 
 export type PlayerId = string;
