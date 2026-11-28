@@ -110,13 +110,18 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       if (this.disposed) return;
       const rosterSet = new Set(roster);
       // Remove peers no longer in roster
+      let removedPeers = false;
       for (const [pid, info] of [...this.peers.entries()]) {
         if (!rosterSet.has(pid)) {
           try { info.rtc.close(); } catch {}
           this.peers.delete(pid);
+          removedPeers = true;
           if (info.joined) this.bus.emit("peerLeave", pid);
         }
       }
+      // Closing a connection locally fires no connectionstatechange: re-elect here,
+      // otherwise a host that left through the roster would stay host forever.
+      if (removedPeers) this.electHost();
       // Cleanup pendingInitiators no longer in roster
       for (const [targetId, info] of [...this.pendingInitiators.entries()]) {
         if (!rosterSet.has(targetId)) {
