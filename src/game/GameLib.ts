@@ -3,6 +3,7 @@ import { PeerManager, SignalingAdapter } from "../net/PeerManager.js";
 import { PingOverlay } from "../overlay/PingOverlay.js";
 import { StateManager } from "../sync/StateManager.js";
 import { VoiceManager } from "../voice/VoiceManager.js";
+import { TransferManager } from "../transfer/TransferManager.js";
 import { MovementSystem } from "./MovementSystem.js";
 import { toArrayBuffer, toBytes } from "../net/frames.js";
 import {
@@ -32,6 +33,8 @@ export class P2PGameLibrary {
   private readonly movement: MovementSystem;
   /** Selective peer voice (`talk` / `listen`) over the existing peer connections. */
   readonly voice: VoiceManager;
+  /** File / blob transfers to a peer, with progress and resume, over the reliable channel. */
+  readonly transfers: TransferManager;
   private readonly localId: PlayerId;
   private readonly signaling: SignalingAdapter;
   private readonly options: Required<Pick<GameLibOptions, "conflictResolution" | "maxPlayers">> & GameLibOptions;
@@ -67,6 +70,7 @@ export class P2PGameLibrary {
     this.localId = options.signaling.localId;
 
     this.voice = new VoiceManager(this.peers, this.bus);
+    this.transfers = new TransferManager(this.peers, this.bus, options.transfers);
     this.overlay = new PingOverlay(this.bus, options.pingOverlay);
     this.movement = new MovementSystem(this.bus, () => this.state.getState(), this.options.movement ?? {}, () => this.localId);
 
@@ -138,6 +142,7 @@ export class P2PGameLibrary {
     this.disposed = true;
     for (const u of this.unsubs) u();
     this.voice.dispose();
+    this.transfers.dispose();
     this.peers.dispose();
     this.signaling?.close?.();
     this.overlay.dispose();

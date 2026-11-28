@@ -20,6 +20,8 @@ export interface GameLibOptions {
   timing?: PeerTimingOptions;
   /** Flow control of the reliable channel (send queue, large messages). Everything is opt-in. */
   flowControl?: FlowControlOptions;
+  /** File / blob transfers (`multiplayer.transfers`). */
+  transfers?: TransferOptions;
 }
 
 /**
@@ -238,6 +240,82 @@ export type VoiceEventHandlerMap = {
 };
 
 export type VoiceEventName = keyof VoiceEventHandlerMap;
+
+// Transfers: files / blobs sent to one peer over the reliable channel
+export interface TransferOptions {
+  /**
+   * Accept incoming transfers without asking. Default: true. Set to false to decide in the
+   * `offer` event (`offer.accept()` / `offer.reject()`), e.g. when the data may already be cached.
+   */
+  autoAccept?: boolean;
+  /** Largest incoming transfer accepted (it is held in memory). Default: 67108864 (64 MiB). */
+  maxSizeBytes?: number;
+  /** Upper bound for the size of a data chunk. Default: whatever fits in one message (`flowControl.maxMessageBytes`). */
+  chunkBytes?: number;
+  /** How long a sender waits for the receiver to accept or reject (ms). Default: 30000. */
+  offerTimeoutMs?: number;
+  /** How long the receiver keeps the bytes of an interrupted transfer so it can be resumed (ms). Default: 300000. */
+  keepPartialMs?: number;
+}
+
+/** What identifies and describes a transfer; `id` is chosen by the sender (e.g. a content hash). */
+export interface TransferInfo {
+  id: string;
+  /** The other side of the transfer */
+  peerId: PlayerId;
+  direction: "send" | "receive";
+  /** Total size in bytes */
+  size: number;
+  name?: string;
+  /** MIME type */
+  type?: string;
+  /** Free-form JSON description supplied by the sender */
+  meta?: unknown;
+}
+
+export interface TransferProgress extends TransferInfo {
+  /** Bytes handed to the channel (send) or received so far (receive) */
+  transferredBytes: number;
+}
+
+export interface IncomingTransferOffer extends TransferInfo {
+  /** Bytes already held from an earlier, interrupted transfer with the same id and size: the transfer resumes there */
+  receivedBytes: number;
+  accept(): void;
+  reject(reason?: string): void;
+}
+
+export interface CompletedTransfer extends TransferInfo {
+  /** The received bytes (receiving side only) */
+  data?: Uint8Array;
+}
+
+export interface FailedTransfer extends TransferProgress {
+  /** "peer-left", "rejected: <reason>", "cancelled", "timeout", "too-large", ... */
+  reason: string;
+}
+
+/** Handle returned by `transfers.send()`. */
+export interface OutgoingTransfer {
+  readonly id: string;
+  readonly peerId: PlayerId;
+  readonly size: number;
+  /** Resolves when the receiver has confirmed every byte; rejects when the transfer fails or is cancelled */
+  readonly done: Promise<void>;
+  /** Bytes handed to the channel so far */
+  readonly sentBytes: number;
+  cancel(): void;
+}
+
+export type TransferEventHandlerMap = {
+  /** Incoming transfer announced by a peer (also emitted when auto-accepted) */
+  offer: (offer: IncomingTransferOffer) => void;
+  progress: (progress: TransferProgress) => void;
+  complete: (transfer: CompletedTransfer) => void;
+  error: (failure: FailedTransfer) => void;
+};
+
+export type TransferEventName = keyof TransferEventHandlerMap;
 
 // Movement: configuration options for smoothing and extrapolation
 export interface MovementOptions {

@@ -124,4 +124,14 @@ describe('P2PGameLibrary reliable queue and binary API', () => {
     expect(() => game.broadcastBinary(new Uint8Array(1))).toThrow('disposed');
     expect(() => game.getSendBacklog('B')).toThrow('disposed');
   });
+
+  it('exposes transfers, configured from the transfers option and disposed with the library', async () => {
+    const { game, reliable } = await gameWithPeer({ transfers: { offerTimeoutMs: 1234 } });
+    expect((game.transfers as any).options.offerTimeoutMs).toBe(1234);
+    const transfer = game.transfers.send('B', new Uint8Array(10), { id: 'f' });
+    expect(reliable.sent.length).toBe(1);
+    game.stop();
+    await expect(transfer.done).rejects.toThrow('disposed');
+    expect(() => game.transfers.send('B', new Uint8Array(1))).toThrow('disposed');
+  });
 });

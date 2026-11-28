@@ -45,6 +45,8 @@ export class ReliableSendQueue {
   private queuedBytes = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private wired: QueueChannel | undefined;
+  private pumping = false;
+  private pumpAgain = false;
 
   constructor(private readonly channel: () => QueueChannel | undefined, private readonly settings: ReliableQueueSettings) {}
 
@@ -68,6 +70,24 @@ export class ReliableSendQueue {
 
   /** Send as much as the channel accepts right now. Call when the channel opens or drains. */
   pump(): void {
+    // A send may synchronously lead to another enqueue (loopback transports, tests):
+    // never re-enter, let the running pass pick the new entries up.
+    if (this.pumping) {
+      this.pumpAgain = true;
+      return;
+    }
+    this.pumping = true;
+    try {
+      do {
+        this.pumpAgain = false;
+        this.drain();
+      } while (this.pumpAgain);
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  private drain(): void {
     this.clearTimer();
     const dc = this.channel();
     if (!dc || dc.readyState !== "open") return; // resumed by the channel's "open"
