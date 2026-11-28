@@ -1,6 +1,6 @@
-import { EventBus } from "../events/EventBus";
-import { PeerManager } from "../net/PeerManager";
-import { PlayerId, VoiceEventHandlerMap, VoiceEventName, VoiceMode, VoiceOptions, VoiceState } from "../types";
+import { EventBus } from "../events/EventBus.js";
+import { PeerManager } from "../net/PeerManager.js";
+import { PlayerId, VoiceEventHandlerMap, VoiceEventName, VoiceMode, VoiceOptions, VoiceState } from "../types.js";
 
 interface VoiceLink {
   mode: VoiceMode;

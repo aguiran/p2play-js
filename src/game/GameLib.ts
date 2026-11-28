@@ -1,9 +1,9 @@
-import { EventBus } from "../events/EventBus";
-import { PeerManager, SignalingAdapter } from "../net/PeerManager";
-import { PingOverlay } from "../overlay/PingOverlay";
-import { StateManager } from "../sync/StateManager";
-import { VoiceManager } from "../voice/VoiceManager";
-import { MovementSystem } from "./MovementSystem";
+import { EventBus } from "../events/EventBus.js";
+import { PeerManager, SignalingAdapter } from "../net/PeerManager.js";
+import { PingOverlay } from "../overlay/PingOverlay.js";
+import { StateManager } from "../sync/StateManager.js";
+import { VoiceManager } from "../voice/VoiceManager.js";
+import { MovementSystem } from "./MovementSystem.js";
 import {
   DeltaStateMessage,
   EventHandlerMap,
@@ -19,7 +19,7 @@ import {
   PlayerId,
   SendOptions,
   SharedPayloadMessage,
-} from "../types";
+} from "../types.js";
 
 export class P2PGameLibrary {
   private readonly bus = new EventBus();

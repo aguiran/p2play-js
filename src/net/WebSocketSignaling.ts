@@ -1,6 +1,6 @@
-import { PlayerId } from "../types";
-import { RECONNECT_BASE_MS, RECONNECT_MAX_MS } from "../defaults";
-import { SignalingAdapter } from "./PeerManager";
+import { PlayerId } from "../types.js";
+import { RECONNECT_BASE_MS, RECONNECT_MAX_MS } from "../defaults.js";
+import { SignalingAdapter } from "./PeerManager.js";
 
 type SignalEnvelope = {
   kind: "desc" | "ice";

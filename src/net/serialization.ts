@@ -1,4 +1,4 @@
-import { NetMessage, SerializationStrategy } from "../types";
+import { NetMessage, SerializationStrategy } from "../types.js";
 
 export interface Serializer {
   encode(msg: NetMessage): string | ArrayBuffer;

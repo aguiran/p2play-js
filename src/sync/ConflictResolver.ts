@@ -1,5 +1,5 @@
-import { ConflictResolution, GlobalGameState, NetMessage, StateDelta } from "../types";
-import { setAtPath } from "./pathUtils";
+import { ConflictResolution, GlobalGameState, NetMessage, StateDelta } from "../types.js";
+import { setAtPath } from "./pathUtils.js";
 
 export class ConflictResolver {
   constructor(_mode: ConflictResolution) {}

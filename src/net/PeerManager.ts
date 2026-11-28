@@ -1,7 +1,7 @@
-import { EventBus } from "../events/EventBus";
-import { BACKPRESSURE_THRESHOLD_BYTES, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS } from "../defaults";
-import { BackpressureOptions, BackpressureStrategy, DebugOptions, NetMessage, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types";
-import { createSerializer, Serializer } from "./serialization";
+import { EventBus } from "../events/EventBus.js";
+import { BACKPRESSURE_THRESHOLD_BYTES, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS } from "../defaults.js";
+import { BackpressureOptions, BackpressureStrategy, DebugOptions, NetMessage, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
+import { createSerializer, Serializer } from "./serialization.js";
 
 export interface SignalingAdapter {
   // Minimal adapter interface to exchange SDP and ICE via any channel (WS, REST, etc.)

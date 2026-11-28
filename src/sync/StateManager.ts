@@ -1,5 +1,5 @@
-import { ConflictResolver } from "./ConflictResolver";
-import { getAtPath, setAtPath } from "./pathUtils";
+import { ConflictResolver } from "./ConflictResolver.js";
+import { getAtPath, setAtPath } from "./pathUtils.js";
 import {
   ConflictResolution,
   DebugOptions,
@@ -9,9 +9,9 @@ import {
   NetMessage,
   PlayerId,
   StateDelta,
-} from "../types";
-import { EventBus } from "../events/EventBus";
-import { isValidNetMessage } from "../net/netMessageGuards";
+} from "../types.js";
+import { EventBus } from "../events/EventBus.js";
+import { isValidNetMessage } from "../net/netMessageGuards.js";
 
 export class StateManager {
   private state: GlobalGameState;
