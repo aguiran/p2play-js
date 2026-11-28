@@ -18,6 +18,41 @@ export interface GameLibOptions {
   movement?: MovementOptions;
   /** Override P2P timing (offer timeout, ping interval). Defaults from internal constants if omitted. Use positive values. */
   timing?: PeerTimingOptions;
+  /** Flow control of the reliable channel (send queue, large messages). Everything is opt-in. */
+  flowControl?: FlowControlOptions;
+}
+
+/**
+ * Flow control of the reliable DataChannel. The queue is always used by `sendReliable`,
+ * `sendBinary` and transfers; `reliable: true` also routes every other reliable message through it.
+ */
+export interface FlowControlOptions {
+  /**
+   * Route all reliable game messages (`sendPayload`, `broadcastPayload`, state, inventory...) through
+   * the flow-controlled queue, and split those larger than `maxMessageBytes`. Default: false
+   * (they are handed to the DataChannel immediately, as before).
+   */
+  reliable?: boolean;
+  /** Queued messages wait while the channel's `bufferedAmount` is at or above this. Default: 1048576 (1 MiB). */
+  highWaterMarkBytes?: number;
+  /** Bulk data (transfers) only goes out while `bufferedAmount` is under this. Default: 262144 (256 KiB). */
+  lowWaterMarkBytes?: number;
+  /**
+   * Largest single DataChannel message. Larger queued messages are split and reassembled by the receiver.
+   * Capped by the connection's own limit when the browser reports it. Default: 65536 (64 KiB).
+   */
+  maxMessageBytes?: number;
+  /** Largest message accepted for reassembly from a peer; bigger ones are dropped. Default: 16777216 (16 MiB). */
+  maxReassembledBytes?: number;
+}
+
+/** Options of `sendBinary` / `broadcastBinary`. */
+export interface BinarySendOptions {
+  /**
+   * Send on the unreliable channel: no queue, no retransmission, dropped when the channel is not
+   * open, and the data must fit in one message (`maxMessageBytes`). Default: false.
+   */
+  unreliable?: boolean;
 }
 
 export interface SendDebugInfo {
@@ -174,6 +209,8 @@ export type EventHandlerMap = {
   peerLeave: (playerId: PlayerId) => void;
   ping: (playerId: PlayerId, ms: number) => void;
   sharedPayload: (from: PlayerId, payload: unknown, channel?: string) => void;
+  /** Raw bytes sent by a peer with `sendBinary` / `broadcastBinary`. */
+  binaryPayload: (from: PlayerId, data: ArrayBuffer, channel?: string) => void;
   netMessage: (msg: NetMessage, meta?: NetMessageMeta) => void;
   hostChange: (hostId: PlayerId) => void;
   maxCapacityReached: (maxPlayers: number) => void;

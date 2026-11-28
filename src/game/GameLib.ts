@@ -4,7 +4,9 @@ import { PingOverlay } from "../overlay/PingOverlay.js";
 import { StateManager } from "../sync/StateManager.js";
 import { VoiceManager } from "../voice/VoiceManager.js";
 import { MovementSystem } from "./MovementSystem.js";
+import { toArrayBuffer, toBytes } from "../net/frames.js";
 import {
+  BinarySendOptions,
   DeltaStateMessage,
   EventHandlerMap,
   EventName,
@@ -59,7 +61,8 @@ export class P2PGameLibrary {
       options.debug,
       options.backpressure,
       this.options.maxPlayers,
-      options.timing
+      options.timing,
+      options.flowControl
     );
     this.localId = options.signaling.localId;
 
@@ -223,6 +226,69 @@ export class P2PGameLibrary {
     }
     const msg: SharedPayloadMessage = { t: "payload", from: selfId, ts: performance.now(), seq: this.nextSeq(selfId), payload, channel };
     this.peers.send(to, msg, options);
+  }
+
+  /**
+   * Send an application payload to one peer on the reliable channel, with flow control:
+   * the message waits in a queue while the channel is saturated or not open yet, and is split
+   * when larger than the maximum message size (the receiver gets it whole, as `sharedPayload`).
+   * Resolves once it has been handed to the DataChannel; rejects if the peer is unknown or
+   * leaves first.
+   */
+  sendReliable(to: PlayerId, payload: unknown, channel?: string): Promise<void> {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    if (to === this.localId) {
+      this.bus.emit("sharedPayload", this.localId, payload, channel);
+      return Promise.resolve();
+    }
+    const msg: SharedPayloadMessage = { t: "payload", from: this.localId, ts: performance.now(), seq: this.nextSeq(this.localId), payload, channel };
+    return this.peers.sendMessageQueued(to, msg);
+  }
+
+  /**
+   * Same as `sendReliable` towards every connected peer (the local sender receives
+   * `sharedPayload` too, like `broadcastPayload`). Resolves once every copy was handed over
+   * or given up (peer left).
+   */
+  broadcastReliable(payload: unknown, channel?: string): Promise<void> {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    const msg: SharedPayloadMessage = { t: "payload", from: this.localId, ts: performance.now(), seq: this.nextSeq(this.localId), payload, channel };
+    const sends = this.peers.getPeerIds().map((id) => this.peers.sendMessageQueued(id, msg));
+    this.state.handleNetMessage(msg);
+    return Promise.allSettled(sends).then(() => undefined);
+  }
+
+  /**
+   * Send raw bytes to one peer, without JSON or base64. The receiver gets a `binaryPayload`
+   * event with an `ArrayBuffer`. Reliable by default (queued with flow control, any size);
+   * `{ unreliable: true }` sends immediately on the unreliable channel (one message, may be lost).
+   */
+  sendBinary(to: PlayerId, data: ArrayBuffer | ArrayBufferView, channel?: string, options?: BinarySendOptions): Promise<void> {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    const bytes = toBytes(data);
+    if (to === this.localId) {
+      this.bus.emit("binaryPayload", this.localId, toArrayBuffer(bytes), channel);
+      return Promise.resolve();
+    }
+    return this.peers.sendBinary(to, bytes, channel, options);
+  }
+
+  /** Send raw bytes to every connected peer (the local sender receives `binaryPayload` too). */
+  broadcastBinary(data: ArrayBuffer | ArrayBufferView, channel?: string, options?: BinarySendOptions): Promise<void> {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    const bytes = toBytes(data);
+    const sent = this.peers.broadcastBinary(bytes, channel, options);
+    this.bus.emit("binaryPayload", this.localId, toArrayBuffer(bytes), channel);
+    return sent;
+  }
+
+  /**
+   * Bytes still waiting to leave towards a peer on the reliable channel (send queue plus the
+   * DataChannel's own buffer). 0 when everything has been sent, or when the peer is unknown.
+   */
+  getSendBacklog(peerId: PlayerId): number {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    return this.peers.getReliableBacklog(peerId);
   }
 
   // State sync strategies
