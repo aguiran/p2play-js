@@ -18,6 +18,43 @@ export interface GameLibOptions {
   movement?: MovementOptions;
   /** Override P2P timing (offer timeout, ping interval). Defaults from internal constants if omitted. Use positive values. */
   timing?: PeerTimingOptions;
+  /** Flow control of the reliable channel (send queue, large messages). Everything is opt-in. */
+  flowControl?: FlowControlOptions;
+  /** File / blob transfers (`multiplayer.transfers`). */
+  transfers?: TransferOptions;
+}
+
+/**
+ * Flow control of the reliable DataChannel. The queue is always used by `sendReliable`,
+ * `sendBinary` and transfers; `reliable: true` also routes every other reliable message through it.
+ */
+export interface FlowControlOptions {
+  /**
+   * Route all reliable game messages (`sendPayload`, `broadcastPayload`, state, inventory...) through
+   * the flow-controlled queue, and split those larger than `maxMessageBytes`. Default: false
+   * (they are handed to the DataChannel immediately, as before).
+   */
+  reliable?: boolean;
+  /** Queued messages wait while the channel's `bufferedAmount` is at or above this. Default: 1048576 (1 MiB). */
+  highWaterMarkBytes?: number;
+  /** Bulk data (transfers) only goes out while `bufferedAmount` is under this. Default: 262144 (256 KiB). */
+  lowWaterMarkBytes?: number;
+  /**
+   * Largest single DataChannel message. Larger queued messages are split and reassembled by the receiver.
+   * Capped by the connection's own limit when the browser reports it. Default: 65536 (64 KiB).
+   */
+  maxMessageBytes?: number;
+  /** Largest message accepted for reassembly from a peer; bigger ones are dropped. Default: 16777216 (16 MiB). */
+  maxReassembledBytes?: number;
+}
+
+/** Options of `sendBinary` / `broadcastBinary`. */
+export interface BinarySendOptions {
+  /**
+   * Send on the unreliable channel: no queue, no retransmission, dropped when the channel is not
+   * open, and the data must fit in one message (`maxMessageBytes`). Default: false.
+   */
+  unreliable?: boolean;
 }
 
 export interface SendDebugInfo {
@@ -65,6 +102,11 @@ export interface PeerTimingOptions {
    * (unanswered offer, connection timeout or failure). Default: 1000.
    */
   offerRetryDelayMs?: number;
+  /**
+   * How long (ms) a peer elected host without holding the room's state waits for another peer
+   * to hand that state over, before treating its own state as the room's. Default: 2000.
+   */
+  stateHandoverTimeoutMs?: number;
 }
 
 export type PlayerId = string;
@@ -134,6 +176,13 @@ export interface ObjectTransferMessage extends NetMessageBase {
 export interface FullStateMessage extends NetMessageBase {
   t: "state_full";
   state: GlobalGameState;
+  /**
+   * Set by a host that does not hold the room's state yet (it just entered a room where others
+   * already were). Peers that hold the state do not apply it: they answer with their own.
+   */
+  unsynced?: boolean;
+  /** Set on the state sent in answer to an `unsynced` host. */
+  handover?: boolean;
 }
 
 export interface DeltaStateMessage extends NetMessageBase {
@@ -158,6 +207,12 @@ export type NetMessage =
   | DeltaStateMessage
   | SharedPayloadMessage;
 
+/** How a network message reached us. */
+export interface NetMessageMeta {
+  /** True when the message arrived on the reliable (ordered, exactly-once) DataChannel. */
+  reliable?: boolean;
+}
+
 export type EventHandlerMap = {
   playerMove: (playerId: PlayerId, position: { x: number; y: number; z?: number }) => void;
   inventoryUpdate: (playerId: PlayerId, inventory: InventoryItem[]) => void;
@@ -168,10 +223,20 @@ export type EventHandlerMap = {
   peerLeave: (playerId: PlayerId) => void;
   ping: (playerId: PlayerId, ms: number) => void;
   sharedPayload: (from: PlayerId, payload: unknown, channel?: string) => void;
-  netMessage: (msg: NetMessage) => void;
+  /** Raw bytes sent by a peer with `sendBinary` / `broadcastBinary`. */
+  binaryPayload: (from: PlayerId, data: ArrayBuffer, channel?: string) => void;
+  netMessage: (msg: NetMessage, meta?: NetMessageMeta) => void;
   hostChange: (hostId: PlayerId) => void;
   maxCapacityReached: (maxPlayers: number) => void;
+  /** The signaling server sent the list of players present in the room (local player included when the server lists it). */
+  roster: (roster: PlayerId[]) => void;
 };
+
+/**
+ * Where the direct connection to another player stands: "connected" (usable), "connecting"
+ * (offer sent or being answered, not usable yet) or "none" (nothing in progress).
+ */
+export type PeerConnectionStatus = "connected" | "connecting" | "none";
 
 export type EventName = keyof EventHandlerMap;
 
@@ -196,6 +261,89 @@ export type VoiceEventHandlerMap = {
 
 export type VoiceEventName = keyof VoiceEventHandlerMap;
 
+// Transfers: files / blobs sent to one peer over the reliable channel
+export interface TransferOptions {
+  /**
+   * Accept incoming transfers without asking. Default: true. Set to false to decide in the
+   * `offer` event (`offer.accept()` / `offer.reject()`), e.g. when the data may already be cached.
+   */
+  autoAccept?: boolean;
+  /** Largest incoming transfer accepted (it is held in memory). Default: 67108864 (64 MiB). */
+  maxSizeBytes?: number;
+  /**
+   * Upper bound for the announced sizes of all unfinished incoming transfers together (in
+   * progress, waiting for an answer, or kept for a resume): what peers can make this client hold
+   * in memory. An offer that does not fit first evicts interrupted transfers kept for a resume
+   * (oldest first), then is refused with "busy". Default: 4 × `maxSizeBytes`.
+   */
+  maxTotalBytes?: number;
+  /** Upper bound for the size of a data chunk. Default: whatever fits in one message (`flowControl.maxMessageBytes`). */
+  chunkBytes?: number;
+  /** How long a sender waits for the receiver to accept or reject (ms). Default: 30000. */
+  offerTimeoutMs?: number;
+  /** How long the receiver keeps the bytes of an interrupted transfer so it can be resumed (ms). Default: 300000. */
+  keepPartialMs?: number;
+}
+
+/** What identifies and describes a transfer; `id` is chosen by the sender (e.g. a content hash). */
+export interface TransferInfo {
+  id: string;
+  /** The other side of the transfer */
+  peerId: PlayerId;
+  direction: "send" | "receive";
+  /** Total size in bytes */
+  size: number;
+  name?: string;
+  /** MIME type */
+  type?: string;
+  /** Free-form JSON description supplied by the sender */
+  meta?: unknown;
+}
+
+export interface TransferProgress extends TransferInfo {
+  /** Bytes handed to the channel (send) or received so far (receive) */
+  transferredBytes: number;
+}
+
+export interface IncomingTransferOffer extends TransferInfo {
+  /** Bytes already held from an earlier, interrupted transfer with the same id and size: the transfer resumes there */
+  receivedBytes: number;
+  accept(): void;
+  reject(reason?: string): void;
+}
+
+export interface CompletedTransfer extends TransferInfo {
+  /** The received bytes (receiving side only) */
+  data?: Uint8Array;
+}
+
+export interface FailedTransfer extends TransferProgress {
+  /** "peer-left", "rejected: <reason>" (e.g. "rejected: too-large", "rejected: busy"), "cancelled", "timeout", "send-failed", "disposed" */
+  reason: string;
+}
+
+/** Handle returned by `transfers.send()`. */
+export interface OutgoingTransfer {
+  readonly id: string;
+  readonly peerId: PlayerId;
+  readonly size: number;
+  /** Resolves when the receiver has confirmed every byte; rejects when the transfer fails or is cancelled */
+  readonly done: Promise<void>;
+  /** Bytes handed to the channel so far */
+  readonly sentBytes: number;
+  cancel(): void;
+}
+
+export type TransferEventHandlerMap = {
+  /** Incoming transfer announced by a peer (also emitted when auto-accepted) */
+  offer: (offer: IncomingTransferOffer) => void;
+  progress: (progress: TransferProgress) => void;
+  complete: (transfer: CompletedTransfer) => void;
+  error: (failure: FailedTransfer) => void;
+};
+
+export type TransferEventName = keyof TransferEventHandlerMap;
+
 // Movement: configuration options for smoothing and extrapolation
 export interface MovementOptions {
   /** Maximum speed bound in units per second */
@@ -210,5 +358,68 @@ export interface MovementOptions {
   ignoreWorldBounds?: boolean;
   /** Sphere radius for player-player collisions */
   playerRadius?: number;
+  /**
+   * Explicit world box, per axis; takes precedence over `worldBounds` (whose box starts at 0).
+   * It can be centred on 0 or negative, and an axis without `min`/`max` is free. A function
+   * gives a box per player (e.g. the room the player is in); `undefined` means no bound.
+   */
+  worldBox?: WorldBox | ((player: PlayerState) => WorldBox | undefined);
+  /**
+   * Axes of the ground plane. "xy" (default): z is the third axis, as before. "xz": players walk
+   * on x/z and y is the vertical axis. Used by the "slide" collision mode, which works in that plane.
+   */
+  groundAxes?: "xy" | "xz";
+  /**
+   * How remote players move between two updates. "extrapolate" (default): the received position
+   * is applied at once, then prolonged along the velocity. "smooth": the displayed position
+   * glides towards the received one (prolonged along the velocity for `extrapolationMs` at most)
+   * and `getState()` exposes that displayed position.
+   */
+  remoteMotion?: "extrapolate" | "smooth";
+  /** "smooth" only: time constant (ms) of the glide towards the received position. Default: 100. */
+  smoothingTimeMs?: number;
+  /**
+   * Distance beyond which a move is a teleport rather than a walk (respawn, room change). With
+   * "smooth", a remote player further than this from its received position jumps to it instead
+   * of gliding. With the "slide" collision mode, a local step longer than this is not swept
+   * against the other players. Default: no limit.
+   */
+  snapDistance?: number;
+  /** Player-player collision behaviour. Default: `{ mode: "push" }`, as before. */
+  collision?: CollisionOptions;
+}
+
+/** Axis-aligned box; a missing bound leaves that side open. */
+export interface WorldBox {
+  minX?: number;
+  maxX?: number;
+  minY?: number;
+  maxY?: number;
+  minZ?: number;
+  maxZ?: number;
+}
+
+export interface CollisionOptions {
+  /**
+   * "push" (default): the local player is pushed straight out of any other player's sphere (3D).
+   * "slide": in the ground plane, the local player is stopped at the edge of the other player's
+   * disc and slides along it; it is never moved when it is not getting closer, and it stays in
+   * place rather than being squeezed between two players. "off": no player-player collision.
+   */
+  mode?: "push" | "slide" | "off";
+  /**
+   * Return false for pairs that must not collide: another room or floor, a spectator, a
+   * team-mate... Called with the local player and each other player, in every mode.
+   */
+  filter?: (local: PlayerState, other: PlayerState) => boolean;
+  /**
+   * Called when a collision moved the local player, to check the corrected position against the
+   * application's level (walls, floors). Return a position to use instead, `false` to send the
+   * player back to its previous position, or nothing to accept the correction.
+   */
+  validatePosition?: (
+    candidate: { x: number; y: number; z?: number },
+    context: { previous: { x: number; y: number; z?: number }; player: PlayerState }
+  ) => { x: number; y: number; z?: number } | boolean | null | undefined | void;
 }
 

@@ -111,6 +111,7 @@ multiplayer.setStateAndBroadcast("playerA", [
 
 - WebRTC DataChannels (P2P) synchronization + WebSocket signaling (rooms)
 - **Dual DataChannels per peer**: automatic routing between a fast unreliable channel (move/ping) and a reliable channel (inventory, transfers, state sync, payloads)
+- **Binary messages, flow control and file transfers**: raw bytes without base64, a send queue that respects `bufferedAmount` and the maximum message size, and resumable transfers with progress
 - **Selective peer voice** (since `v0.3.0`): bidirectional (`talk`) or one-way (`listen`) audio per peer pair, negotiated on the existing peer connections — no extra mesh, no SFU, no signaling protocol change
 - Global shared state: players, inventories, objects, tick. `getState()` returns a deep copy so mutations do not affect internal state; use `broadcastMove()`, `setStateAndBroadcast()`, etc. to mutate and sync.
 - Sync strategies: the library handles both full snapshots (`state_full`) and delta updates (`state_delta`). Your app decides when to send each via `broadcastFullState()` or `broadcastDelta()`.
@@ -143,6 +144,124 @@ multiplayer.sendPayload("playerA", "playerB", data, "channel", { unreliable: tru
 ```
 
 `broadcastMove` always uses unreliable (by design). `broadcastFullState` and `broadcastDelta` always use reliable (critical data).
+
+### Binary messages
+
+`sendBinary` / `broadcastBinary` send raw bytes (an `ArrayBuffer` or any typed array / `DataView`) without JSON or base64. Receivers get a `binaryPayload` event with an `ArrayBuffer` and the optional channel name. Like the other broadcasts, the local sender receives the event too.
+
+```ts
+multiplayer.on("binaryPayload", (from, data, channel) => {
+  if (channel === "texture") useBytes(new Uint8Array(data));
+});
+
+await multiplayer.sendBinary("playerB", bytes, "texture");        // reliable, any size
+await multiplayer.broadcastBinary(positionBytes, "pos", { unreliable: true }); // one message, may be lost
+```
+
+Reliable binary messages go through the flow-controlled queue described below; `{ unreliable: true }` sends immediately on the unreliable channel and requires the data to fit in a single message. `broadcastBinary` resolves once every peer's copy has been handed over or given up (a peer that left); it only rejects when the data cannot be sent at all. Peers running a version older than this feature (before `v0.4.0`) ignore binary messages.
+
+### Flow control on the reliable channel
+
+`RTCDataChannel.send()` buffers without limit: handing it megabytes at once saturates the channel and delays everything sent afterwards. The library keeps a send queue per peer for the reliable channel:
+
+- data is only handed to the DataChannel while `bufferedAmount` is under a high water mark, and resumes when it drains (`bufferedamountlow`);
+- messages larger than the maximum message size are split and reassembled by the receiver;
+- game messages always go before bulk data (file transfers), which only uses the channel under a low water mark. Game messages and bulk data still share one ordered channel: a game message waits behind the bulk data already handed to the channel (at most the low water mark), never behind the rest of the transfer.
+
+The queue is used by `sendReliable`, `broadcastReliable`, `sendBinary`, `broadcastBinary` and transfers. Those methods return a promise that resolves once the message has been handed to the DataChannel, and rejects if the peer leaves first:
+
+```ts
+await multiplayer.sendReliable("playerB", bigLevelDescription, "level"); // received as sharedPayload
+multiplayer.getSendBacklog("playerB"); // bytes still waiting (queue + DataChannel buffer)
+```
+
+Existing methods (`sendPayload`, `broadcastPayload`, state and inventory messages) are unchanged by default: they are handed to the DataChannel immediately, so they can overtake a message still waiting in the queue. To route them through the queue as well (one order for everything reliable), opt in:
+
+```ts
+const multiplayer = new P2PGameLibrary({
+  signaling,
+  flowControl: {
+    reliable: true,              // default false
+    highWaterMarkBytes: 1048576, // default 1 MiB
+    lowWaterMarkBytes: 262144,   // default 256 KiB (bulk data)
+    maxMessageBytes: 65536,      // default 64 KiB, capped by what the connection reports
+    maxReassembledBytes: 16777216, // default 16 MiB a peer can have in reassembly: beyond it, the message is dropped
+  },
+});
+```
+
+### File and blob transfers
+
+`multiplayer.transfers` sends a `Blob`/`File`, an `ArrayBuffer` or a typed array to one peer, as raw binary chunks in the bulk lane of the queue: a large transfer neither saturates the channel nor blocks game messages.
+
+```ts
+// Sender
+const transfer = multiplayer.transfers.send("playerB", file, {
+  id: contentHash,          // optional; identifies the content for resuming
+  name: file.name,
+  meta: { level: "castle" },
+});
+multiplayer.transfers.on("progress", (p) => console.log(p.direction, p.transferredBytes, "/", p.size));
+await transfer.done;        // resolves when the receiver has every byte; transfer.cancel() aborts
+
+// Receiver
+multiplayer.transfers.on("complete", (t) => {
+  if (t.direction === "receive") save(t.name, t.data); // Uint8Array
+});
+multiplayer.transfers.on("error", (e) => console.warn(e.id, e.reason, e.transferredBytes));
+```
+
+By default incoming transfers are accepted automatically. To decide (for example when the content may already be cached), disable it and answer the `offer` event:
+
+```ts
+const multiplayer = new P2PGameLibrary({ signaling, transfers: { autoAccept: false } });
+multiplayer.transfers.on("offer", (offer) => {
+  if (cache.has(offer.id)) offer.reject("already-have");
+  else offer.accept();
+});
+```
+
+**Resume.** When a transfer is interrupted (the sender leaves, the channel fails), the receiver keeps the bytes it has (`keepPartialMs`, 5 minutes by default). When the same `id` with the same size is offered again — by the same peer after it reconnects, or by another peer such as a new host — the receiver asks only for the missing part (`offer.receivedBytes` tells how much it already has). Use a stable `id` (a content hash) to benefit from it. `transfers.discard(id)` frees kept bytes.
+
+Options: `autoAccept` (default `true`), `maxSizeBytes` (default 64 MiB; received data is held in memory), `maxTotalBytes` (default 4 × `maxSizeBytes`: what all unfinished incoming transfers may hold together; an offer that does not fit evicts interrupted transfers kept for a resume, oldest first, then is refused with `"rejected: busy"`), `chunkBytes`, `offerTimeoutMs` (default 30 s), `keepPartialMs`.
+
+### Movement options
+
+`tick()` runs the built-in movement helpers on `state.players`. The defaults are unchanged; the following options are opt-in.
+
+```ts
+const multiplayer = new P2PGameLibrary({
+  signaling,
+  movement: {
+    // World bounds that can be centred on 0 or negative; an axis without bounds is free.
+    // A function gives a box per player (e.g. the room the player is in).
+    worldBox: { minX: -12, maxX: 12, minZ: -8, maxZ: 8 },
+    // Players walk on x/z, y is the vertical axis
+    groundAxes: "xz",
+    // Remote players glide towards the received position instead of jumping to it
+    remoteMotion: "smooth",
+    smoothingTimeMs: 100,   // time constant of the glide
+    extrapolationMs: 250,   // how long a late update is prolonged along the velocity
+    snapDistance: 3,        // beyond this, a move is a teleport: no glide, no collision sweep
+    maxSpeed: 8,
+    playerRadius: 0.3,
+    collision: {
+      mode: "slide",        // "push" (default) | "slide" | "off"
+      // Pairs that must not collide: another room or floor, spectators, team-mates...
+      filter: (local, other) => roomOf(local.id) === roomOf(other.id) && Math.abs(local.position.y - other.position.y) < 1,
+      // Check the corrected position against your own level (walls, floors)
+      validatePosition: (candidate, { previous }) => (level.isWalkable(candidate) ? candidate : false),
+    },
+  },
+});
+```
+
+- `worldBox` takes precedence over `worldBounds` (whose box starts at 0) and `ignoreWorldBounds`.
+- With `remoteMotion: "smooth"`, `getState().players[id].position` is the displayed (smoothed) position of remote players; the `playerMove` event still carries the position as received. The local player is never moved by the smoothing.
+- Collision `mode: "slide"` stops the local player at the edge of another player's disc in the ground plane (`groundAxes`) and lets it slide along it; it does not eject a player that already overlaps another one, and keeps it in place rather than squeezing it between two players. Only the local player is ever moved. A local step longer than `snapDistance` is a teleport and is not swept against the other players.
+- `collision.filter` is the hook for everything the library cannot know about your world (rooms, floors, teams, ghosts): return `false` and the pair does not collide, in every mode.
+- `validatePosition` is called only when a collision moved the local player. Return another position, `false` to send the player back to where it was before the move, or nothing to accept.
+- `slideAgainstCircles(previous, wanted, others, radius)` is exported for applications that run their own movement loop.
 
 ### Selective peer voice (talk / listen)
 
@@ -275,8 +394,9 @@ const multiplayer = new P2PGameLibrary({
 
 - Sender-owned behavior: each sender owns updates for its own movement and inventory messages.
 - Transfers are validated against the sender inventory (item existence and quantity checks).
-- Ordering & deduplication: each application message carries `seq` (per-sender monotonic counter). Receivers ignore any `seq` lower or equal to the last applied value for that sender.
+- Ordering & deduplication: each application message carries `seq` (per-sender monotonic counter). On the unreliable channel, receivers ignore any `seq` lower or equal to the last applied value for that sender. Messages received on the reliable channel are never filtered: that channel is ordered and exactly-once by itself, and the two channels are not ordered relative to each other (a reliable message that was retransmitted can arrive after a later unreliable one).
 - Last-Writer-Wins (LWW): the latest `seq` per sender wins.
+- Deleting: a state change whose value is `undefined` removes the key, on the sender and on the peers (`setStateAndBroadcast(id, [{ path: "objects.door", value: undefined }])`).
 - No echo relay: peers never re-broadcast application messages.
 
 ### Serialization / compression
@@ -296,9 +416,25 @@ const multiplayer = new P2PGameLibrary({
 - Rooms: group isolation via the WS server.
 - Full‑mesh: every peer establishes a direct link to all others (deterministic initiation via roster and IDs).
 - Deterministic host election: numeric order for digit-only IDs (e.g. `"2"` before `"10"`), strict binary order otherwise. Automatic migration on host loss via `hostChange`.
-- Host sends `state_full` on join/migration to realign everyone.
+- Host sends `state_full` on join/migration to realign everyone (see "State authority and host changes" below).
 - Connection establishment is retried: an offer left unanswered for `timing.pendingOfferTimeoutMs` (default 30 s), a negotiated connection that does not reach `connected` within `timing.connectTimeoutMs` (default 30 s) or a connection that fails is dropped, then offered again after `timing.offerRetryDelayMs` (default 1 s) for as long as the signaling roster still lists the peer.
 - The roster sent by the signaling server is authoritative: it must list every player currently in the room. Peers missing from it are disconnected, and offers are only made to the peers it lists.
+
+- A player that starts over under the same id (page reload) while its previous connection still looks alive is recognized by its offer (new SDP session): the old connection is replaced at once (`peerLeave`, then `peerJoin` when the new one is up) instead of waiting for it to time out.
+
+#### State authority and host changes
+
+The shared state belongs to the room, not to the host. The host's job is to pass it on: it sends a full state to players who join and realigns everyone when it takes over. That only makes sense if the host actually holds the room's state, and election by smallest id does not guarantee it: a newcomer, or the previous host after a page reload, can be elected with an empty state. Since `v0.4.0` the library tracks this:
+
+- A player **holds the room's state** when it was alone in the room when it entered (first roster listing nobody else), or once it has applied the full state of a player that holds it.
+- A host that does not hold it yet still sends its full states as before, but marks them `unsynced: true`. Players that hold the state **do not apply them**; each answers once with its own state (`handover: true`). The host applies the first answer, then broadcasts a regular full state: everyone ends up on the room's state, with the new host.
+- Players that do not hold the state either (everybody just arrived) apply an unsynced state as before, unless their own state is more advanced (higher `tick`, i.e. it has seen changes the host's has not): then they keep it and hand it over too.
+- If nobody answers within `timing.stateHandoverTimeoutMs` (default 2000 ms; e.g. the other players run an older version), the host's own state becomes the room's state, which is what always happened before.
+- After a signaling reconnection (`reconnect: true`), a player must be confirmed again the same way: it does not impose what it kept while it was away.
+
+Nothing changes for the application: `hostChange`, `stateSync` and `getState()` behave as before, and a full state you broadcast yourself with `broadcastFullState()` is always applied. Every player must run `v0.4.0` or later for the protection to hold: an older host does not mark its states, and older players apply marked ones.
+
+With `cleanupOnPeerLeave: true`, the host removes the entries of players who leave. When the player who leaves *is* the host, the newly elected host does it.
 
 ### WebSocket signaling
 
@@ -325,6 +461,21 @@ try {
 }
 ```
 
+**Player id already in use:** two connections under the same player id in the same room (the same player in two tabs or on two devices) cannot work: signaling messages addressed to that id reach both. The reference server detects it (see below) and tells the newcomer, whose `onError` receives `"duplicate_id"` (exported as `SIGNALING_DUPLICATE_ID`). That instance then stops signaling for good, without reconnecting: it stays alone, and the connection that was there first is not disturbed. Show the player a message and, if you want to try again later, create a new `WebSocketSignaling` and `P2PGameLibrary`.
+
+```ts
+import { SIGNALING_DUPLICATE_ID, SIGNALING_UNREACHABLE } from "@p2play-js/p2p-game";
+
+const signaling = new WebSocketSignaling(playerId, roomId, url, {
+  onError: (code) => {
+    if (code === SIGNALING_DUPLICATE_ID) showMessage("This player is already connected from another tab or device.");
+    if (code === SIGNALING_UNREACHABLE) showOfflineScreen();
+  },
+});
+```
+
+A reconnection is not a duplicate: when the previous connection of that player is dying (page reload, network change), the server lets the new one take over. With a signaling server that does not make the check (including the reference server before `v0.4.0`), nothing is reported and the behaviour is the same as before.
+
 **Room token (optional):** When your signaling server requires a room token (`REQUIRE_ROOM_TOKEN=1`), pass it in options so the client sends it on register:
 
 ```ts
@@ -344,12 +495,16 @@ The reference WS server (`examples/server/ws-server.mjs`) supports optional secu
 | `ENFORCE_SESSION_IDENTITY=1` | off | Server overwrites `from` with the session identity when relaying; clients cannot spoof another peer’s id. With token auth, identity can be taken from the JWT `sub` claim at register. |
 | `REQUIRE_ROOM_TOKEN=1` | off | Register requires a valid JWT; missing or invalid token is rejected. Requires `ROOM_TOKEN_SECRET` to be set (server exits otherwise). |
 | `STRICT_ENVELOPES=1` | off | Server validates message shape (required fields, allowed `kind`); invalid messages are rejected and the connection is closed. |
+| `REJECT_DUPLICATE_IDS=1` | off | A second live connection under a player id already in the room is closed after being told `duplicate_id`. Off: it is told, then still admitted as older servers did (clients from `v0.4.0` stand down by themselves; older clients behave as before). |
+| `DUPLICATE_PROBE_MS` | `2000` | How long the previous connection of a player id has to answer a ping before the new one takes over. |
+
+**Duplicate player ids.** When a register arrives under a player id that another socket of the room already carries, the server puts it on hold and pings that socket. If it answers, the id is in use: the newcomer gets `{ sys: 'error', roomId, code: 'duplicate_id' }`. If it does not answer within `DUPLICATE_PROBE_MS`, or closes meanwhile, it was a dying connection (page reload, lost network): it is dropped and the newcomer takes its place; the other players see that id leave the roster and come back, so they reconnect cleanly. A custom signaling server can implement the same rule and send the same error message.
 
 **Default (dev):** No token, no strict validation, server trusts client `from` for roster/relay. Suitable for local development and demos.
 
 **Token format (when `REQUIRE_ROOM_TOKEN=1`):** JWT signed with HS256. Expected claims: `sub` (string, player id), optionally `roomId` (string), `exp` (numeric timestamp). Secret is read from `ROOM_TOKEN_SECRET`. Generate the JWT with your auth backend (e.g. `jsonwebtoken` or Node `crypto.createHmac('sha256', secret)`); the server verifies signature and uses `sub` as session identity when `ENFORCE_SESSION_IDENTITY=1`. If the JWT contains a `roomId` claim, it must match the register message’s `roomId` or the server rejects the register with `auth_required`.
 
-**Rejection behavior:** On register or envelope failure the server sends a single message `{ sys: 'error', code: 'auth_required' }` or `{ sys: 'error', code: 'invalid_envelope' }` then closes the connection. The client can handle `close`/error to show a message or attempt reconnection.
+**Rejection behavior:** On register or envelope failure the server sends a single message `{ sys: 'error', roomId, code: 'auth_required' }` or `{ sys: 'error', roomId, code: 'invalid_envelope' }` (`roomId` is present when the server knows it) then closes the connection. The client receives the code through `onError`.
 
 **Envelope schema (when `STRICT_ENVELOPES=1`):** Every message must have `roomId` (string) and `kind` in `['register', 'desc', 'ice']`. Register messages must also have `announce` and `from`. Processing order: 1) validate envelope, 2) resolve identity / register, 3) validate token if required.
 
@@ -435,6 +590,7 @@ Since `v0.2.1`, mutation events fire on the sender and on receiving peers (the s
 | inventoryUpdate  | (playerId, items)                                  | Inventory updated (sender + receivers) |
 | objectTransfer   | (from, to, item)                                   | Object transferred (sender + receivers) |
 | sharedPayload    | (from, payload, channel?)                          | Generic payload (sender for `broadcastPayload`; receiver for `sendPayload`; local emit for self-targeted `sendPayload`) |
+| binaryPayload    | (from, data, channel?)                             | Raw bytes (`ArrayBuffer`) sent with `sendBinary` / `broadcastBinary` |
 | stateSync        | (state)                                            | Full snapshot applied (sender + receivers) |
 | stateDelta       | (delta)                                            | State delta applied (sender + receivers) |
 | peerJoin         | (playerId)                                         | Peer connected           |
@@ -442,20 +598,37 @@ Since `v0.2.1`, mutation events fire on the sender and on receiving peers (the s
 | hostChange       | (hostId)                                           | New host                 |
 | ping             | (playerId, ms)                                     | RTT to peer              |
 | maxCapacityReached | (maxPlayers)                                     | Capacity reached; new connections refused |
+| roster           | (playerIds)                                        | List of players in the room, as sent by the signaling server |
 
-Voice events live on a dedicated emitter (`multiplayer.voice.on(...)`): `remoteStream`, `remoteStreamRemoved`, `state`, `error` — see "Selective peer voice" above.
+Voice events live on a dedicated emitter (`multiplayer.voice.on(...)`): `remoteStream`, `remoteStreamRemoved`, `state`, `error` — see "Selective peer voice" above. Transfer events live on `multiplayer.transfers.on(...)`: `offer`, `progress`, `complete`, `error`.
+
+### Room and connection introspection
+
+- `getRoster()`: players in the room according to the signaling server (last roster received).
+- `getPeerIds()`: players the local player is directly connected to.
+- `getPeerConnectionStatus(peerId)`: `"connected"`, `"connecting"` or `"none"`.
+- `getHostId()`: current host.
+
+Comparing the two lists tells "alone in the room" from "others are here but not connected yet". A newcomer refused by a full room gets no `maxCapacityReached` when nobody offers to it; it can detect the situation itself:
+
+```ts
+multiplayer.on("roster", (roster) => {
+  if (roster.length > maxPlayers && multiplayer.getPeerIds().length === 0) showRoomFull();
+});
+```
 
 ### Lifecycle & presence
 
 - Presence: `announcePresence(playerId)` broadcasts the joiner's initial position to other peers so they render the player immediately. Since `v0.2.1`, the host also registers every new peer in its own `state.players` (with position `{x:0,y:0}`) and emits a local `stateDelta` as soon as the `peerJoin` fires, so the host's UI is never stuck waiting for the joiner's first move. The host does not re-broadcast this entry: each peer remains the sender‑owned authority for its own `players.<id>` path, and the joiner's `announcePresence` (or any subsequent move) updates other peers directly.
-- `peerJoin`/`peerLeave`: the UI can show/hide entities. Host‑side cleanup can be automated by enabling `cleanupOnPeerLeave: true` in `P2PGameLibrary` options: the host removes the leaving player's entries and broadcasts a delta accordingly.
+- `peerJoin`/`peerLeave`: the UI can show/hide entities. Host‑side cleanup can be automated by enabling `cleanupOnPeerLeave: true` in `P2PGameLibrary` options: the host removes the leaving player's entries and broadcasts a delta accordingly (when the host itself leaves, the newly elected host does it).
+- Headless use (Node, workers): `P2PGameLibrary` can be built without a DOM. The ping overlay needs a canvas (`pingOverlay.canvas`, or one it creates in the page); without either it is simply not created and `setPingOverlayEnabled()` does nothing. You still have to provide the WebRTC and WebSocket globals your runtime lacks.
 - Capacity limit: set `maxPlayers` to cap the room size. When capacity is reached, the library will not initiate new connections and will ignore incoming offers; it emits `maxCapacityReached(maxPlayers)` so you can inform the user/UI.
 
 ### Performance & best practices
 
 - Prefer deltas, use occasional full snapshots (join/migration, catch‑up): practically “hybrid”.
 - Limit update frequency (tick) and consider batching deltas.
-- Monitor `RTCDataChannel.bufferedAmount` to avoid bursts saturating the channel.
+- Large or bursty reliable traffic: use `sendReliable` / transfers, or enable `flowControl.reliable`, so the library watches `bufferedAmount` for you (see "Flow control on the reliable channel").
 
 ### Shared payloads
 
@@ -532,8 +705,8 @@ Notes
 Notes
 - Signaling: targeted (field `to`) via WS; `roster` is broadcast on each join/leave.
 - Full‑mesh: each peer establishes a DataChannel with all others (initiation: smaller id → larger id).
-- Host: deterministically elected; sends `state_full` on join and on migration.
-- Consistency: LWW by `seq` (per sender).
+- Host: deterministically elected; sends `state_full` on join and on migration, once it holds the room's state.
+- Consistency: LWW by `seq` (per sender) on the unreliable channel; the reliable channel is ordered by itself.
 - Sync: frequent deltas, occasional full (hybrid = combined usage).
 
 ### License

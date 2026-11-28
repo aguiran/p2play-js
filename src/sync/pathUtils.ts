@@ -35,3 +35,26 @@ export function setAtPath(obj: Record<string, unknown>, path: string, value: unk
   }
   cursor[segments[segments.length - 1]] = value;
 }
+
+/** Remove the key at `path`, if it exists. Missing intermediate objects are left alone (nothing is created). */
+export function deleteAtPath(obj: Record<string, unknown>, path: string): void {
+  const segments = path.split(".");
+  if (segments.some(isUnsafeSegment)) return;
+  let cursor: unknown = obj;
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (cursor === null || typeof cursor !== "object") return;
+    cursor = (cursor as Record<string, unknown>)[segments[i]];
+  }
+  if (cursor === null || typeof cursor !== "object") return;
+  delete (cursor as Record<string, unknown>)[segments[segments.length - 1]];
+}
+
+/**
+ * Apply one change of a delta: a change without a value removes the key. That is what a
+ * deleted path looks like once it went over the wire (JSON drops `undefined`), and leaving
+ * the key behind with an `undefined` value would break every loop over the collection.
+ */
+export function applyAtPath(obj: Record<string, unknown>, path: string, value: unknown): void {
+  if (value === undefined) deleteAtPath(obj, path);
+  else setAtPath(obj, path, value);
+}

@@ -8,6 +8,7 @@ export * from "./overlay/PingOverlay.js";
 export * from "./game/GameLib.js";
 export * from "./game/MovementSystem.js";
 export * from "./voice/VoiceManager.js";
+export * from "./transfer/TransferManager.js";
 export * from "./net/serialization.js";
 // new generic payload API types are exported via ./types
 

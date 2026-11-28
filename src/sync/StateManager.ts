@@ -1,5 +1,5 @@
 import { ConflictResolver } from "./ConflictResolver.js";
-import { getAtPath, setAtPath } from "./pathUtils.js";
+import { applyAtPath, getAtPath } from "./pathUtils.js";
 import {
   ConflictResolution,
   DebugOptions,
@@ -7,6 +7,7 @@ import {
   FullStateMessage,
   GlobalGameState,
   NetMessage,
+  NetMessageMeta,
   PlayerId,
   StateDelta,
 } from "../types.js";
@@ -64,11 +65,12 @@ export class StateManager {
 
   /**
    * Apply a set of path-based changes to the local state without emitting network traffic.
-   * Use together with broadcastDelta(paths) to propagate to peers.
+   * Use together with broadcastDelta(paths) to propagate to peers. A change whose value is
+   * `undefined` removes the key, here and on the peers that receive the delta.
    */
   setPathsValues(changes: Array<{ path: string; value: unknown }>): void {
     for (const change of changes) {
-      setAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+      applyAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
     }
   }
 
@@ -103,7 +105,7 @@ export class StateManager {
     this.bus.emit("stateDelta", msg.delta);
   }
 
-  handleNetMessage(msg: NetMessage) {
+  handleNetMessage(msg: NetMessage, meta?: NetMessageMeta) {
     if (!isValidNetMessage(msg as unknown)) {
       if (this.debug.enabled) {
         const m = msg as unknown as Record<string, unknown> | null;
@@ -114,8 +116,11 @@ export class StateManager {
       }
       return;
     }
-    // Drop old/duplicate messages using per-sender sequence
-    if (msg.seq !== undefined) {
+    // Drop old/duplicate messages using per-sender sequence. Only where it can happen: the
+    // reliable channel is ordered and exactly-once, and a sender's counter is shared by both
+    // channels, so a reliable message overtaken by a later unreliable one (retransmission,
+    // send queue) must not be mistaken for a stale one and lost.
+    if (msg.seq !== undefined && !meta?.reliable) {
       const last = this.lastAppliedSeq.get(msg.from) ?? -1;
       if (msg.seq <= last) return; // stale or duplicate
       this.lastAppliedSeq.set(msg.from, msg.seq);

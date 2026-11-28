@@ -16,6 +16,15 @@ const RECONNECT_JITTER = 0.25;
 /** Code passed to `onError` when the signaling server could not be reached at all. */
 export const SIGNALING_UNREACHABLE = "signaling_unreachable";
 
+/**
+ * Code passed to `onError` when the signaling server reports that another live connection is
+ * already registered under the same player id in the room (same player in two tabs or on two
+ * devices). This instance then stops signaling for good: it stays alone and never reconnects,
+ * so the connection that was there first keeps working. Requires a server that checks it
+ * (the reference server does); with a server that does not, nothing is reported.
+ */
+export const SIGNALING_DUPLICATE_ID = "duplicate_id";
+
 export class WebSocketSignaling implements SignalingAdapter {
   public ws: WebSocket;
   private _wired = false;
@@ -51,8 +60,10 @@ export class WebSocketSignaling implements SignalingAdapter {
       reconnect?: boolean;
       roomToken?: string;
       /**
-       * Called with the server's error code (e.g. "auth_required"), or with "signaling_unreachable"
-       * when the server could not be reached at all (once; with `reconnect` the attempts go on).
+       * Called with the server's error code (e.g. "auth_required", or "duplicate_id" when the
+       * player id is already in use in the room: see `SIGNALING_DUPLICATE_ID`), or with
+       * "signaling_unreachable" when the server could not be reached at all (once; with
+       * `reconnect` the attempts go on).
        */
       onError?: (code: string) => void;
       /** Backoff for reconnection: baseMs (default 1000), maxMs (default 30000). Use positive values. */
@@ -66,14 +77,14 @@ export class WebSocketSignaling implements SignalingAdapter {
     this.reconnectBaseMs = options?.reconnectOptions?.baseMs ?? RECONNECT_BASE_MS;
     this.reconnectMaxMs = options?.reconnectOptions?.maxMs ?? RECONNECT_MAX_MS;
     this.resetOpenPromise();
-    this.ws = new WebSocket(serverUrl);
-    this.ws.addEventListener("open", () => {
+    const socket = (this.ws = new WebSocket(serverUrl));
+    socket.addEventListener("open", () => {
       this.everOpened = true;
       this.resolveOpen();
     });
     this.ensureWired();
-    this.ws.addEventListener("close", () => this.handleClose());
-    this.ws.addEventListener("error", () => this.handleClose());
+    socket.addEventListener("close", () => this.handleClose(socket));
+    socket.addEventListener("error", () => this.handleClose(socket));
   }
 
   setReconnectCallbacks(onDisconnect?: () => void, onReconnect?: () => void): void {
@@ -96,8 +107,10 @@ export class WebSocketSignaling implements SignalingAdapter {
     this.isOpen.catch(() => {});
   }
 
-  private handleClose(): void {
+  private handleClose(socket: WebSocket): void {
     if (this.closedIntentionally) return;
+    // Late event of a socket that has been replaced: the current one is not concerned
+    if (socket !== this.ws) return;
     if (!this.everOpened && !this.unreachableNotified) {
       // The server was never reached (refused, DNS failure, wrong URL...): say so instead of
       // leaving register() pending forever. A failure fires both "error" and "close": notify once.
@@ -136,8 +149,12 @@ export class WebSocketSignaling implements SignalingAdapter {
     // Keep the pending promise when no socket ever opened: callers already waiting on
     // register() (initial connection failed) proceed as soon as an attempt succeeds.
     if (this.openSettled) this.resetOpenPromise();
-    this.ws = new WebSocket(this.serverUrl);
-    this.ws.addEventListener("open", () => {
+    const previous = this.ws;
+    const socket = (this.ws = new WebSocket(this.serverUrl));
+    // An "error" without "close" can leave the previous socket open: two live sockets under
+    // the same player id is exactly what the server reports as a duplicate.
+    try { previous.close(); } catch {}
+    socket.addEventListener("open", () => {
       if (this.closedIntentionally) {
         this.resolveOpen();
         return;
@@ -159,8 +176,8 @@ export class WebSocketSignaling implements SignalingAdapter {
       });
       this.resolveOpen();
     });
-    this.ws.addEventListener("close", () => this.handleClose());
-    this.ws.addEventListener("error", () => this.handleClose());
+    socket.addEventListener("close", () => this.handleClose(socket));
+    socket.addEventListener("error", () => this.handleClose(socket));
   }
 
   private ensureWired() {
@@ -170,11 +187,13 @@ export class WebSocketSignaling implements SignalingAdapter {
       try {
         const raw = typeof ev.data === "string" ? ev.data : "{}";
         const msg = JSON.parse(raw) as Record<string, unknown>;
-        if (!msg || msg.roomId !== this.roomId) return;
-        if (msg.sys === "error" && typeof msg.code === "string") {
-          this.onError?.(msg.code);
+        if (!msg) return;
+        // Errors concern this connection: servers do not always say which room they are about
+        if (msg.sys === "error" && typeof msg.code === "string" && (msg.roomId === undefined || msg.roomId === this.roomId)) {
+          this.handleServerError(msg.code);
           return;
         }
+        if (msg.roomId !== this.roomId) return;
         if (msg.sys === "roster") {
           const roster = Array.isArray(msg.roster) ? (msg.roster as PlayerId[]) : [];
           this.rosterHandlers.forEach((h) => h(roster));
@@ -189,6 +208,18 @@ export class WebSocketSignaling implements SignalingAdapter {
         // ignore
       }
     });
+  }
+
+  private handleServerError(code: string): void {
+    if (code === SIGNALING_DUPLICATE_ID) {
+      // Another live connection holds this player id: taking part anyway would make the other
+      // peers flip between the two. Tell the application, then stand down for good.
+      const onError = this.onError;
+      this.close();
+      onError?.(code);
+      return;
+    }
+    this.onError?.(code);
   }
 
   async register(): Promise<void> {
