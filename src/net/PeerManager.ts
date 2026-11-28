@@ -1,6 +1,6 @@
 import { EventBus } from "../events/EventBus.js";
 import { BACKPRESSURE_THRESHOLD_BYTES, CONNECT_TIMEOUT_MS, MAX_MESSAGE_BYTES, MAX_REASSEMBLED_BYTES, OFFER_RETRY_DELAY_MS, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS, QUEUE_POLL_INTERVAL_MS, RELIABLE_HIGH_WATER_MARK_BYTES, RELIABLE_LOW_WATER_MARK_BYTES } from "../defaults.js";
-import { BackpressureOptions, BackpressureStrategy, DebugOptions, FlowControlOptions, NetMessage, NetMessageMeta, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
+import { BackpressureOptions, BackpressureStrategy, DebugOptions, FlowControlOptions, NetMessage, NetMessageMeta, PeerConnectionStatus, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
 import { createSerializer, Serializer } from "./serialization.js";
 import { ReliableSendQueue, SendLane } from "./ReliableSendQueue.js";
 import { byteLengthOf, decodeBinaryFrame, decodeFragment, decodeText, encodeBinaryFrame, exactBuffer, fragmentMessage, frameKind, isFrame, toArrayBuffer, FRAME_BINARY, FRAME_FRAGMENT } from "./frames.js";
@@ -123,6 +123,22 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     return Array.from(this.peers.keys());
   }
 
+  /** Peers whose connection is established (the ones announced by `peerJoin` and not gone since). */
+  getConnectedPeerIds(): PlayerId[] {
+    return [...this.peers.values()].filter((info) => info.joined).map((info) => info.id);
+  }
+
+  /** Last roster received from the signaling server. */
+  getRoster(): PlayerId[] {
+    return [...this.lastRoster];
+  }
+
+  getConnectionStatus(id: PlayerId): PeerConnectionStatus {
+    const info = this.currentConnection(id);
+    if (!info) return "none";
+    return info.joined ? "connected" : "connecting";
+  }
+
   setMediaNegotiationHooks(hooks: MediaNegotiationHooks): void {
     this.mediaHooks = hooks;
   }
@@ -193,6 +209,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           this.createOfferTo(pid).catch(() => {});
         }
       }
+      this.bus.emit("roster", [...roster]);
     });
     this.signaling.onRemoteDescription(async (desc, from) => {
       if (this.disposed) return;

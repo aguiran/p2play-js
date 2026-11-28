@@ -216,7 +216,15 @@ export type EventHandlerMap = {
   netMessage: (msg: NetMessage, meta?: NetMessageMeta) => void;
   hostChange: (hostId: PlayerId) => void;
   maxCapacityReached: (maxPlayers: number) => void;
+  /** The signaling server sent the list of players present in the room (local player included when the server lists it). */
+  roster: (roster: PlayerId[]) => void;
 };
+
+/**
+ * Where the direct connection to another player stands: "connected" (usable), "connecting"
+ * (offer sent or being answered, not usable yet) or "none" (nothing in progress).
+ */
+export type PeerConnectionStatus = "connected" | "connecting" | "none";
 
 export type EventName = keyof EventHandlerMap;
 

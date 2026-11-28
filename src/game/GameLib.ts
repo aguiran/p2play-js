@@ -20,6 +20,7 @@ import {
   NetMessage,
   NetMessageMeta,
   ObjectTransferMessage,
+  PeerConnectionStatus,
   PlayerId,
   SendOptions,
   SharedPayloadMessage,
@@ -340,6 +341,29 @@ export class P2PGameLibrary {
   getHostId(): PlayerId | undefined {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
     return this.peers.getHostId();
+  }
+
+  /** Players the local player is directly connected to right now. */
+  getPeerIds(): PlayerId[] {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    return this.peers.getConnectedPeerIds();
+  }
+
+  /**
+   * Players present in the room according to the signaling server (last roster received; empty
+   * before the first one or while signaling is down). Compare with `getPeerIds()` to tell
+   * "alone in the room" from "others are here but not connected yet", or with `maxPlayers` to
+   * tell that the room holds more players than this client accepts.
+   */
+  getRoster(): PlayerId[] {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    return this.peers.getRoster();
+  }
+
+  /** Where the direct connection to a player stands: "connected", "connecting" or "none". */
+  getPeerConnectionStatus(peerId: PlayerId): PeerConnectionStatus {
+    if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
+    return this.peers.getConnectionStatus(peerId);
   }
 
   // Sequence generator per local sender
