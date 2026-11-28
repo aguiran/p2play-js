@@ -4,6 +4,34 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.1] - 2026-11-28
+
+### Fixed
+- **ICE candidates lost on the answering side.** A connection created from a remote offer was only stored once connected, so the candidates trickled by the offerer in the meantime were buffered and never applied; connections relied on candidates flowing one way and failed at random. Answering connections are now tracked from the start, and buffered candidates are applied only after the remote description is set (they were previously flushed too early and rejected).
+- **Lost offers are sent again.** An offer left unanswered, a negotiated connection that never reaches `connected`, or a connection that fails is dropped and offered again (after `timing.offerRetryDelayMs`, default 1 s) for as long as the roster lists the peer. Previously nothing happened until the roster changed.
+- **Connections stuck in `new`/`connecting` no longer block new offers.** A negotiated connection now has a deadline (`timing.connectTimeoutMs`, default 30 s) on both sides. Failed connections are closed instead of leaking.
+- **Host re-election when the host leaves through the roster.** The roster handler emitted `peerLeave` but never re-ran the election, so `getHostId()` kept returning the departed host and no `hostChange` was emitted.
+- **Wrong host after a brief disconnection.** A late `failed`/`closed` event from a connection that had been replaced removed the *new* connection of the same peer and, for the host, elected someone else while the real host was connected. Events from replaced connections are now ignored.
+- **`start()` no longer waits forever when the signaling server is unreachable.** `WebSocketSignaling` calls `onError("signaling_unreachable")` once and, without `reconnect`, `register()` / `start()` reject. With `reconnect: true`, a pending `register()` now goes through as soon as an attempt succeeds (it previously stayed stuck on the first socket).
+- **First messages dropped after rejoining under the same player id.** The per-sender sequence used for deduplication was kept after a peer left; a player reloading the page restarts at 1 and its messages were dropped as stale until the counter caught up. The sequence is reset on `peerLeave` / `peerJoin`.
+- **ESM output loadable by Node.** Relative imports now carry the `.js` extension; `import "@p2play-js/p2p-game"` no longer fails with `ERR_MODULE_NOT_FOUND` outside a bundler.
+- **Reference signaling server (`examples/server/ws-server.mjs`):** a player id stays in the roster while at least one of its sockets is connected. Closing one of two sockets registered under the same id (reload that registers before the old socket closes, two tabs) removed the player from every later roster. **Redeploy the server to get this fix.**
+
+### Added
+- `PeerTimingOptions.connectTimeoutMs` and `PeerTimingOptions.offerRetryDelayMs` (both optional).
+- `StateManager.resetPeerSequence(peerId)`.
+- `SIGNALING_UNREACHABLE` constant (`"signaling_unreachable"`), the code passed to `WebSocketSignaling`'s `onError`.
+
+### Changed
+- Pending answering-side connections now count towards `maxPlayers`, like pending offers already did.
+
+### Migration
+- No breaking changes, no API removed or renamed. Things you may notice:
+  - `start()` can now reject (unreachable signaling server without `reconnect`): add a `catch` if you relied on it never settling.
+  - `onError` can receive the new code `"signaling_unreachable"`.
+  - Offers are retried on their own: application-level retry loops and workarounds reaching into `PeerManager` internals (`peers`, `pendingInitiators`, `createOfferTo`, `createPeer`) can be removed.
+  - `hostChange` is now emitted when the host leaves through the roster and is no longer emitted spuriously after a replaced connection dies.
+
 ## [0.3.0] - 2026-06-19
 
 ### Added

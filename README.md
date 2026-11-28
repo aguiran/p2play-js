@@ -7,7 +7,7 @@ Modular TypeScript library to build browser-based P2P (WebRTC) multiplayer games
 [![npm version](https://img.shields.io/npm/v/@p2play-js/p2p-game.svg)](https://www.npmjs.com/package/@p2play-js/p2p-game)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![codecov](https://codecov.io/gh/aguiran/p2play-js/graph/badge.svg)](https://codecov.io/gh/aguiran/p2play-js)
-[![Bundle size](https://deno.bundlejs.com/badge?q=@p2play-js/p2p-game@0.3.0)](https://bundlejs.com/?q=p2play-js)
+[![Bundle size](https://deno.bundlejs.com/badge?q=@p2play-js/p2p-game@0.3.1)](https://bundlejs.com/?q=p2play-js)
 
 ### Visual Example / Demo
 
@@ -42,7 +42,7 @@ const multiplayer = new P2PGameLibrary({
   // serialization: 'binary-min',
   // cleanupOnPeerLeave: true,
   // backpressure: { strategy: 'coalesce-moves', thresholdBytes: 262144 },
-  // timing: { pendingOfferTimeoutMs: 30000, pingIntervalMs: 2000 }, // override P2P timing (use positive values)
+  // timing: { pendingOfferTimeoutMs: 30000, connectTimeoutMs: 30000, offerRetryDelayMs: 1000, pingIntervalMs: 2000 }, // override P2P timing (use positive values)
   // debug: {
   //   enabled: true,
   //   onSend(info) {
@@ -297,6 +297,8 @@ const multiplayer = new P2PGameLibrary({
 - Full‑mesh: every peer establishes a direct link to all others (deterministic initiation via roster and IDs).
 - Deterministic host election: numeric order for digit-only IDs (e.g. `"2"` before `"10"`), strict binary order otherwise. Automatic migration on host loss via `hostChange`.
 - Host sends `state_full` on join/migration to realign everyone.
+- Connection establishment is retried: an offer left unanswered for `timing.pendingOfferTimeoutMs` (default 30 s), a negotiated connection that does not reach `connected` within `timing.connectTimeoutMs` (default 30 s) or a connection that fails is dropped, then offered again after `timing.offerRetryDelayMs` (default 1 s) for as long as the signaling roster still lists the peer.
+- The roster sent by the signaling server is authoritative: it must list every player currently in the room. Peers missing from it are disconnected, and offers are only made to the peers it lists.
 
 ### WebSocket signaling
 
@@ -309,6 +311,19 @@ const signaling = new WebSocketSignaling("playerA", "room-42", "ws://localhost:8
 ```
 
 When enabled, the client will reconnect with exponential backoff (base 1s, max 30s, 0–25% jitter), re-join the room and receive a fresh roster; the library clears peers on disconnect and resyncs state from the host when reconnected. Calling `signaling.close()` (e.g. when the user stops the game) disables any further reconnection. The default is `reconnect: false` so existing apps are unchanged. You can override backoff with **`reconnectOptions`**: `{ baseMs: 1000, maxMs: 30000 }` (defaults; use positive values).
+
+**Unreachable server:** if the WebSocket never opens (wrong URL, server down), `onError` is called once with `"signaling_unreachable"`. Without `reconnect`, `register()` — and therefore `multiplayer.start()` — rejects with an `Error` instead of waiting forever; with `reconnect: true` the attempts go on and `start()` resolves once the server is reached.
+
+```ts
+const signaling = new WebSocketSignaling("playerA", "room-42", "ws://localhost:8787", {
+  onError: (code) => { if (code === "signaling_unreachable") showOfflineScreen(); },
+});
+try {
+  await multiplayer.start();
+} catch (e) {
+  // signaling server unreachable
+}
+```
 
 **Room token (optional):** When your signaling server requires a room token (`REQUIRE_ROOM_TOKEN=1`), pass it in options so the client sends it on register:
 
