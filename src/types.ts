@@ -331,5 +331,62 @@ export interface MovementOptions {
   ignoreWorldBounds?: boolean;
   /** Sphere radius for player-player collisions */
   playerRadius?: number;
+  /**
+   * Explicit world box, per axis; takes precedence over `worldBounds` (whose box starts at 0).
+   * It can be centred on 0 or negative, and an axis without `min`/`max` is free. A function
+   * gives a box per player (e.g. the room the player is in); `undefined` means no bound.
+   */
+  worldBox?: WorldBox | ((player: PlayerState) => WorldBox | undefined);
+  /**
+   * Axes of the ground plane. "xy" (default): z is the third axis, as before. "xz": players walk
+   * on x/z and y is the vertical axis. Used by the "slide" collision mode and `verticalTolerance`.
+   */
+  groundAxes?: "xy" | "xz";
+  /**
+   * How remote players move between two updates. "extrapolate" (default): the received position
+   * is applied at once, then prolonged along the velocity. "smooth": the displayed position
+   * glides towards the received one (prolonged along the velocity for `extrapolationMs` at most)
+   * and `getState()` exposes that displayed position.
+   */
+  remoteMotion?: "extrapolate" | "smooth";
+  /** "smooth" only: time constant (ms) of the glide towards the received position. Default: 100. */
+  smoothingTimeMs?: number;
+  /** "smooth" only: beyond this distance the player jumps to the received position (teleport, room change). Default: no jump. */
+  snapDistance?: number;
+  /** Player-player collision behaviour. Default: `{ mode: "push" }`, as before. */
+  collision?: CollisionOptions;
+}
+
+/** Axis-aligned box; a missing bound leaves that side open. */
+export interface WorldBox {
+  minX?: number;
+  maxX?: number;
+  minY?: number;
+  maxY?: number;
+  minZ?: number;
+  maxZ?: number;
+}
+
+export interface CollisionOptions {
+  /**
+   * "push" (default): the local player is pushed straight out of any other player's sphere (3D).
+   * "slide": in the ground plane, the local player is stopped at the edge of the other player's
+   * disc and slides along it; it is never moved when it is not getting closer, and it stays in
+   * place rather than being squeezed between two players. "off": no player-player collision.
+   */
+  mode?: "push" | "slide" | "off";
+  /** "slide" only: players further apart than this on the vertical axis do not collide (other floor). Default: no limit. */
+  verticalTolerance?: number;
+  /** Return false for pairs that must not collide (different room, spectator...). */
+  filter?: (local: PlayerState, other: PlayerState) => boolean;
+  /**
+   * Called when a collision moved the local player, to check the corrected position against the
+   * application's level (walls, floors). Return a position to use instead, `false` to send the
+   * player back to its previous position, or nothing to accept the correction.
+   */
+  validatePosition?: (
+    candidate: { x: number; y: number; z?: number },
+    context: { previous: { x: number; y: number; z?: number }; player: PlayerState }
+  ) => { x: number; y: number; z?: number } | boolean | null | undefined | void;
 }
 
