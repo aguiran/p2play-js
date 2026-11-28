@@ -44,11 +44,11 @@
   },
   "sideEffects": false,
   "devDependencies": {
-    "@vitest/coverage-v8": "^4.0.18",
-    "esbuild": "^0.28.0",
+    "@vitest/coverage-v8": "^4.1.12",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3",
-    "vitest": "^4.0.18",
-    "ws": "^8.19.0"
+    "vitest": "^4.1.12",
+    "ws": "^8.23.1"
   },
   "repository": {
     "type": "git",
