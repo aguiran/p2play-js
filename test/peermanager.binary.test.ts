@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { installFakeRTC } from './helpers/fakes';
 import { connectedPair } from './helpers/pair';
-import { encodeFragment } from '../src/net/frames';
+import { encodeBinaryFrame, encodeFragment } from '../src/net/frames';
 import type { NetMessage } from '../src/types';
 
 const sizeOf = (d: string | ArrayBuffer) => (typeof d === 'string' ? new TextEncoder().encode(d).byteLength : d.byteLength);
@@ -173,15 +173,35 @@ describe('PeerManager binary messages, flow control and large messages', () => {
     await expect(a.pm.sendBinary('B', pattern(100))).rejects.toThrow('too small');
   });
 
-  it('broadcastBinary reaches every peer and only fails when every send failed', async () => {
+  it('broadcastBinary reaches every peer and only fails when the data cannot be sent at all', async () => {
     const { a, b } = await connectedPair();
     const got: ArrayBuffer[] = [];
     b.bus.on('binaryPayload', (_from, data) => got.push(data));
     await a.pm.broadcastBinary(pattern(8), 'c');
     expect(got.length).toBe(1);
     await expect(a.pm.broadcastBinary(pattern(8), 'x'.repeat(70_000))).rejects.toThrow('too long');
+    // A peer leaving before its copy went out is given up, not an error
+    a.reliable.bufferedAmount = 10_000_000;
+    const pending = a.pm.broadcastBinary(pattern(8), 'c');
+    a.signaling.__triggerRoster(['A']);
+    await expect(pending).resolves.toBeUndefined();
+    // Same for an unreliable copy that does not fit in one message
+    const second = await connectedPair({ flowControl: { maxMessageBytes: 100 } });
+    await expect(second.a.pm.broadcastBinary(pattern(500), 'c', { unreliable: true })).resolves.toBeUndefined();
     a.pm.dispose();
     await expect(a.pm.broadcastBinary(pattern(8))).resolves.toBeUndefined();
+  });
+
+  it('encodes a broadcast once: every peer queue shares the same bytes', async () => {
+    const { a } = await connectedPair();
+    const frames: unknown[] = [];
+    const original = (a.pm as any).enqueueReliable.bind(a.pm);
+    (a.pm as any).enqueueReliable = (peer: unknown, payload: unknown, lane: unknown) => { frames.push(payload); return original(peer, payload, lane); };
+    // A second (not yet connected) entry in the peer table
+    (a.pm as any).peers.set('C', { id: 'C', rtc: { close() {} }, pingMs: 0 });
+    a.pm.broadcastBinary(pattern(8), 'c').catch(() => {});
+    expect(frames.length).toBe(2);
+    expect(frames[0]).toBe(frames[1]);
   });
 
   it('fails queued sends when the peer leaves', async () => {
@@ -241,6 +261,32 @@ describe('PeerManager binary messages, flow control and large messages', () => {
     spy.mockRestore();
   });
 
+  it('bounds everything a peer has in reassembly at once, and ignores fragments on the unreliable channel', async () => {
+    const { b } = await connectedPair({ flowControl: { maxReassembledBytes: 100 } });
+    const got: ArrayBuffer[] = [];
+    b.bus.on('binaryPayload', (_from, data) => got.push(data));
+    const feed = (frame: Uint8Array, dc = b.reliable) => dc.onmessage?.({ data: frame.buffer as ArrayBuffer });
+    const body = (n: number) => encodeBinaryFrame(undefined, new Uint8Array(n).fill(7));
+    const half = (frame: Uint8Array, first: boolean) => frame.subarray(first ? 0 : frame.byteLength / 2, first ? frame.byteLength / 2 : undefined);
+
+    // Two messages of 60 bytes each interleaved (normal and bulk lanes): 120 bytes held would exceed the limit
+    const m1 = body(56);
+    const m2 = body(56);
+    feed(encodeFragment(1, 0, 2, false, half(m1, true)));
+    feed(encodeFragment(2, 0, 2, false, half(m2, true)));
+    feed(encodeFragment(1, 1, 2, false, half(m1, false)));   // completes message 1: 90 held at most
+    expect(got.length).toBe(1);
+    feed(encodeFragment(3, 0, 2, false, new Uint8Array(80))); // 30 + 80 > 100: dropped
+    expect((b.pm.getPeer('A') as any).fragments.has(3)).toBe(false);
+    feed(encodeFragment(2, 1, 2, false, half(m2, false)));   // message 2 was not affected
+    expect(got.length).toBe(2);
+
+    // The unreliable channel is unordered: nothing is reassembled from it
+    feed(encodeFragment(9, 0, 1, false, body(4)), b.unreliable);
+    expect(got.length).toBe(2);
+    expect((b.pm.getPeer('A') as any).fragments.size).toBe(0);
+  });
+
   it('routes other frame kinds to registered handlers and drops unknown ones', async () => {
     const spy = vi.spyOn(console, 'debug').mockImplementation(() => {});
     const { b } = await connectedPair({ debug: true });
@@ -269,6 +315,16 @@ describe('PeerManager binary messages, flow control and large messages', () => {
     peer.dcReliable = undefined;
     a.pm.sendBinary('B', pattern(10)).catch(() => {});
     expect(a.pm.getReliableBacklog('B')).toBe(14);
+  });
+
+  it('counts the backlog in bytes, whatever the characters', async () => {
+    const { a } = await connectedPair();
+    a.reliable.bufferedAmount = 10_000_000; // saturated: everything stays in the queue
+    a.pm.sendQueued('B', 'abc').catch(() => {});
+    expect(a.pm.getReliableBacklog('B')).toBe(10_000_000 + 3);
+    a.pm.sendQueued('B', 'é€😀\ud800').catch(() => {}); // 2 + 3 + 4 bytes, and a lone surrogate (3)
+    expect(a.pm.getReliableBacklog('B')).toBe(10_000_000 + 3 + 12);
+    expect(new TextEncoder().encode('é€😀').byteLength).toBe(9);
   });
 
   it('drops a broken fragment sequence quietly when debug is off', async () => {

@@ -6,6 +6,8 @@ import { VoiceManager } from "../voice/VoiceManager.js";
 import { TransferManager } from "../transfer/TransferManager.js";
 import { MovementSystem } from "./MovementSystem.js";
 import { toArrayBuffer, toBytes } from "../net/frames.js";
+import { isValidNetMessage } from "../net/netMessageGuards.js";
+import { STATE_HANDOVER_TIMEOUT_MS } from "../defaults.js";
 import {
   BinarySendOptions,
   DeltaStateMessage,
@@ -30,7 +32,8 @@ export class P2PGameLibrary {
   private readonly bus = new EventBus();
   private readonly state: StateManager;
   private readonly peers: PeerManager;
-  private readonly overlay: PingOverlay;
+  /** Absent when there is no canvas to draw on (no `pingOverlay.canvas` and no DOM: Node, workers). */
+  private overlay: PingOverlay | undefined;
   private readonly movement: MovementSystem;
   /** Selective peer voice (`talk` / `listen`) over the existing peer connections. */
   readonly voice: VoiceManager;
@@ -41,6 +44,21 @@ export class P2PGameLibrary {
   private readonly options: Required<Pick<GameLibOptions, "conflictResolution" | "maxPlayers">> & GameLibOptions;
   private readonly unsubs: Array<() => void> = [];
   private disposed = false;
+  /**
+   * True once this peer holds the room's shared state: it was alone when it entered the room,
+   * or it has applied the state of a peer that held it. Until then its own state is not
+   * authoritative, even if it is elected host (see "State authority and host changes" in the README).
+   */
+  private synced = false;
+  /** A roster has been received since the room was (re)joined */
+  private rosterSeen = false;
+  /** Elected host without the room's state: deadline for a peer to hand it over */
+  private handoverTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly handoverTimeoutMs: number;
+  /** Peers already answered with our state on their current connection */
+  private readonly handedOverTo = new Set<PlayerId>();
+  /** Players who left and whose entries the host must remove (`cleanupOnPeerLeave`) */
+  private readonly pendingCleanup = new Set<PlayerId>();
 
   constructor(options: GameLibOptions & { signaling: SignalingAdapter }) {
     this.signaling = options.signaling;
@@ -72,17 +90,33 @@ export class P2PGameLibrary {
 
     this.voice = new VoiceManager(this.peers, this.bus);
     this.transfers = new TransferManager(this.peers, this.bus, options.transfers);
-    this.overlay = new PingOverlay(this.bus, options.pingOverlay);
+    this.handoverTimeoutMs = options.timing?.stateHandoverTimeoutMs ?? STATE_HANDOVER_TIMEOUT_MS;
+    this.overlay = this.createOverlay();
     this.movement = new MovementSystem(this.bus, () => this.state.getState(), this.options.movement ?? {}, () => this.localId);
 
     // Route network messages to state manager
-    this.unsubs.push(this.bus.on("netMessage", (msg: NetMessage, meta?: NetMessageMeta) => this.state.handleNetMessage(msg, meta)));
+    this.unsubs.push(this.bus.on("netMessage", (msg: NetMessage, meta?: NetMessageMeta) => this.routeNetMessage(msg, meta)));
 
-    // When we become host, push a fresh full state to stabilize all peers
+    // Entering a room where nobody else is: our state is the room's state
+    this.unsubs.push(this.bus.on("roster", (roster: PlayerId[]) => {
+      if (this.rosterSeen) return;
+      this.rosterSeen = true;
+      if (roster.every((id) => id === this.localId)) this.synced = true;
+    }));
+
+    // When we become host, push a full state to stabilize all peers. A host that does not
+    // hold the room's state yet (newcomer or returning player with the smallest id) marks it
+    // "unsynced": peers that hold the state keep theirs and hand it over instead.
     this.unsubs.push(this.bus.on("hostChange", (hostId: PlayerId) => {
-      if (hostId === this.localId) {
-        this.broadcastFullState(this.localId);
+      if (hostId !== this.localId) {
+        this.stopHandoverTimer();
+        this.pendingCleanup.clear(); // the new host cleans up
+        return;
       }
+      // Players who left while the host was leaving too (or was the one leaving)
+      this.flushCleanup();
+      this.broadcastHostState();
+      if (!this.synced && this.peers.getConnectedPeerIds().length > 0) this.startHandoverTimer();
     }));
 
     // Host: insert joiner into state.players (so the host's own UI is not
@@ -96,6 +130,9 @@ export class P2PGameLibrary {
       // New connection, possibly a new session of that player (page reload under the
       // same id): its sequence numbers start again, forget the ones seen before.
       this.state.resetPeerSequence(peerId);
+      this.handedOverTo.delete(peerId);
+      // Host without the room's state: this peer may be the one holding it, give it time to answer
+      if (!this.synced && this.peers.getHostId() === this.localId) this.startHandoverTimer();
       // micro-task to let hostChange propagate first
       setTimeout(() => {
         if (this.disposed) return;
@@ -114,6 +151,7 @@ export class P2PGameLibrary {
           ts: performance.now(),
           state: this.state.getState(),
         };
+        if (!this.synced) fullMsg.unsynced = true;
         this.peers.send(peerId, fullMsg);
         if (isNewPlayer) {
           const delta = this.state.buildDeltaFromPaths([`players.${peerId}`]);
@@ -125,28 +163,119 @@ export class P2PGameLibrary {
     // Cleanup option: if we are the host, remove the leaving player and broadcast
     this.unsubs.push(this.bus.on("peerLeave", (peerId: PlayerId) => {
       this.state.resetPeerSequence(peerId);
-      const hostId = this.peers.getHostId();
-      if (hostId && hostId === this.localId && this.options.cleanupOnPeerLeave) {
-        const st = this.state.getState();
-        delete st.players[peerId];
-        delete st.inventories[peerId];
-        this.broadcastDelta(this.localId, [
-          `players.${peerId}`,
-          `inventories.${peerId}`
-        ]);
+      this.handedOverTo.delete(peerId);
+      if (!this.options.cleanupOnPeerLeave) return;
+      this.pendingCleanup.add(peerId);
+      if (this.peers.getHostId() === this.localId) {
+        this.flushCleanup();
+      } else {
+        // `peerLeave` comes before the election it may trigger: when the leaving player was
+        // the host, `hostChange` (emitted right after, synchronously) cleans up if we are
+        // elected. Otherwise the cleanup is the host's job: forget it.
+        queueMicrotask(() => this.pendingCleanup.clear());
       }
     }));
+  }
+
+  /** The ping overlay needs a canvas: the one supplied, or one it creates in the page. */
+  private createOverlay(): PingOverlay | undefined {
+    const options = this.options.pingOverlay;
+    if (options?.canvas == null && typeof document === "undefined") {
+      if (options?.enabled && this.options.debug?.enabled) console.debug("[p2play] ping overlay disabled: no canvas and no DOM");
+      return undefined;
+    }
+    return new PingOverlay(this.bus, options);
+  }
+
+  /** Host-side removal of the players who left (`cleanupOnPeerLeave`), broadcast as one delta. */
+  private flushCleanup(): void {
+    if (this.pendingCleanup.size === 0) return;
+    const st = this.state.getState();
+    const paths: string[] = [];
+    for (const peerId of this.pendingCleanup) {
+      delete st.players[peerId];
+      delete st.inventories[peerId];
+      paths.push(`players.${peerId}`, `inventories.${peerId}`);
+    }
+    this.pendingCleanup.clear();
+    this.broadcastDelta(this.localId, paths);
+  }
+
+  /**
+   * Full states received from peers decide whether we hold the room's state:
+   * - from a host that does not hold it ("unsynced"): if we do, we keep ours and hand it over;
+   *   if we do not either, it is applied as before (nobody has anything better);
+   * - a handover answer that comes after we got the state is ignored;
+   * - anything else is applied and makes us a holder of the room's state.
+   */
+  private routeNetMessage(msg: NetMessage, meta?: NetMessageMeta): void {
+    if (msg && msg.t === "state_full" && msg.from !== this.localId && isValidNetMessage(msg)) {
+      if (msg.unsynced === true) {
+        if (this.synced) {
+          this.handOverState(msg.from);
+          return;
+        }
+      } else if (msg.handover === true && this.synced) {
+        return;
+      }
+      this.state.handleNetMessage(msg, meta);
+      if (msg.unsynced !== true) this.becomeSynced();
+      return;
+    }
+    this.state.handleNetMessage(msg, meta);
+  }
+
+  /** Send our state to a host that announced it does not hold the room's state (once per connection). */
+  private handOverState(to: PlayerId): void {
+    if (this.handedOverTo.has(to) || !this.peers.getPeer(to)) return;
+    this.handedOverTo.add(to);
+    const msg: FullStateMessage = { t: "state_full", from: this.localId, ts: performance.now(), state: this.state.getState(), handover: true };
+    this.peers.send(to, msg);
+  }
+
+  /** We now hold the room's state; if we are the host, everyone is realigned on it. */
+  private becomeSynced(): void {
+    if (this.synced) return;
+    this.synced = true;
+    this.stopHandoverTimer();
+    if (this.peers.getHostId() === this.localId && this.peers.getPeerIds().length > 0) this.broadcastHostState();
+  }
+
+  private startHandoverTimer(): void {
+    this.stopHandoverTimer();
+    this.handoverTimer = setTimeout(() => {
+      this.handoverTimer = undefined;
+      // Nobody handed a state over (peers running an older version, or as new as we are):
+      // ours becomes the room's state, as it always did before.
+      this.becomeSynced();
+    }, this.handoverTimeoutMs);
+  }
+
+  private stopHandoverTimer(): void {
+    if (this.handoverTimer !== undefined) {
+      clearTimeout(this.handoverTimer);
+      this.handoverTimer = undefined;
+    }
+  }
+
+  /** The host's own full-state broadcast, marked "unsynced" while we do not hold the room's state. */
+  private broadcastHostState(): void {
+    const msg: FullStateMessage = { t: "state_full", from: this.localId, ts: performance.now(), seq: this.nextSeq(this.localId), state: this.state.getState() };
+    if (!this.synced) msg.unsynced = true;
+    this.peers.broadcast(msg);
+    this.bus.emit("stateSync", this.state.getState());
   }
 
   stop(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopHandoverTimer();
     for (const u of this.unsubs) u();
     this.voice.dispose();
     this.transfers.dispose();
     this.peers.dispose();
     this.signaling?.close?.();
-    this.overlay.dispose();
+    this.overlay?.dispose();
     this.movement.dispose();
     this.bus.clear();
   }
@@ -157,7 +286,13 @@ export class P2PGameLibrary {
     const sig = this.signaling as { setReconnectCallbacks?: (onDisconnect: () => void, onReconnect: () => void) => void };
     if (typeof sig.setReconnectCallbacks === "function") {
       sig.setReconnectCallbacks(
-        () => this.peers.handleSignalingDisconnect(),
+        () => {
+          // Out of the room: whatever happens there from now on is unknown to us
+          this.synced = false;
+          this.rosterSeen = false;
+          this.stopHandoverTimer();
+          this.peers.handleSignalingDisconnect();
+        },
         () => this.state.prepareForResync()
       );
     }
@@ -328,7 +463,9 @@ export class P2PGameLibrary {
 
   setPingOverlayEnabled(enabled: boolean) {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
-    this.overlay.setEnabled(enabled);
+    // No canvas at construction time (headless): try again now, the page may exist by then
+    this.overlay ??= this.createOverlay();
+    this.overlay?.setEnabled(enabled);
   }
 
   // Game loop helpers

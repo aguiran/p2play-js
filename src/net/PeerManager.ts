@@ -62,6 +62,11 @@ export interface MediaNegotiationHooks {
 
 const UNRELIABLE_TYPES: ReadonlySet<string> = new Set(["move", "ping", "pong"]);
 
+/** Session id of an SDP: second field of its origin line, `o=<username> <sess-id> <sess-version> ...`. */
+function sdpSessionId(sdp: string | undefined): string | undefined {
+  return sdp ? /^o=\S+ (\S+) /m.exec(sdp)?.[1] : undefined;
+}
+
 export class PeerManager {
   private peers: Map<PlayerId, PeerInfo> = new Map();
   private bus: EventBus;
@@ -238,8 +243,17 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         // Must run before the capacity check, which would otherwise reject
         // renegotiation offers from existing peers when the room is full.
         if (info?.rtc.connectionState === "connected") {
-          await this.handleRenegotiationOffer(info, desc, from);
-          return;
+          if (!this.isNewSessionOffer(info, desc)) {
+            await this.handleRenegotiationOffer(info, desc, from);
+            return;
+          }
+          // The peer started over (page reload, new instance under the same id) and we have
+          // not noticed yet that its previous connection is dead: applying this offer to the
+          // old RTCPeerConnection could never work. Replace the connection instead of waiting
+          // for the old one to time out.
+          if (this.debug.enabled) console.debug("[p2play] connection replaced by a new session:", from);
+          this.dropReplacedConnection(info);
+          info = undefined;
         }
         // Capacity check: ignore offers if at capacity (a pending attempt from the same peer is about to be replaced, so it does not count)
         const replacedSlots = !info && this.pendingResponders.has(from) ? 1 : 0;
@@ -572,6 +586,32 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     this.settleNegotiation(info);
   }
 
+  /**
+   * True when an offer received from a connected peer clearly comes from another
+   * RTCPeerConnection than the one we are connected to: its SDP origin (`o=` line) carries a
+   * different session id. A renegotiation keeps the session id and only raises the version.
+   * When either description has no origin line, the offer is treated as a renegotiation.
+   */
+  private isNewSessionOffer(info: PeerInfo, offer: RTCSessionDescriptionInit): boolean {
+    const current = sdpSessionId(info.rtc.remoteDescription?.sdp);
+    const incoming = sdpSessionId(offer.sdp);
+    return current !== undefined && incoming !== undefined && current !== incoming;
+  }
+
+  /** Forget an established connection that its peer has replaced; the peer leaves, then joins again once the new one is up. */
+  private dropReplacedConnection(info: PeerInfo): void {
+    this.clearConnectTimeout(info.id);
+    this.peers.delete(info.id);
+    this.releaseQueues(info);
+    try { info.rtc.close(); } catch {}
+    if (info.joined) {
+      info.joined = false;
+      this.bus.emit("peerLeave", info.id);
+    }
+    if (this.hostId === info.id) this.hostId = undefined;
+    this.electHost();
+  }
+
   /** Negotiation back to "stable": notify the media layer and replay any queued renegotiation. */
   private settleNegotiation(info: PeerInfo): void {
     info.negotiating = false;
@@ -829,21 +869,32 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     } catch (error) {
       return Promise.reject(error);
     }
+    return this.sendBinaryFrame(peer, frame, options);
+  }
+
+  /**
+   * Send raw bytes to every peer. Resolves once every peer's copy was handed over or given up
+   * (the peer left, or an unreliable copy did not fit); rejects only when the data cannot be
+   * sent to anyone (invalid channel name).
+   */
+  broadcastBinary(data: Uint8Array, channel?: string, options?: { unreliable?: boolean }): Promise<void> {
+    let frame: Uint8Array;
+    try {
+      frame = encodeBinaryFrame(channel, data); // encoded once, shared by every peer's queue
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const sends = [...this.peers.values()].map((peer) => this.sendBinaryFrame(peer, frame, options));
+    return Promise.allSettled(sends).then(() => undefined);
+  }
+
+  private sendBinaryFrame(peer: PeerInfo, frame: Uint8Array, options?: { unreliable?: boolean }): Promise<void> {
     if (!options?.unreliable) return this.enqueueReliable(peer, frame, "normal");
     if (frame.byteLength > this.maxMessageBytesFor(peer)) {
       return Promise.reject(new Error(`Unreliable binary message too large: ${frame.byteLength} bytes`));
     }
     this.trySend(peer.dcUnreliable, exactBuffer(frame), true);
     return Promise.resolve();
-  }
-
-  /** Send raw bytes to every peer. Resolves once every peer's copy was handed over or given up. */
-  broadcastBinary(data: Uint8Array, channel?: string, options?: { unreliable?: boolean }): Promise<void> {
-    const sends = this.getPeerIds().map((id) => this.sendBinary(id, data, channel, options));
-    return Promise.allSettled(sends).then((results) => {
-      const failed = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
-      if (failed && results.every((r) => r.status === "rejected")) throw failed.reason;
-    });
   }
 
   /** Bytes for this peer's reliable channel that are still waiting: in the queue plus in the channel's own buffer. */
@@ -917,6 +968,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
 
   /** Reassemble a message that was split by the sender, then process it as if received whole. */
   private handleFragment(from: PlayerId, frame: Uint8Array, kind?: "unreliable" | "reliable"): void {
+    // Fragments only make sense on the ordered channel, which is the only one senders split on
+    if (kind === "unreliable") return;
     const peer = this.peers.get(from);
     const fragment = decodeFragment(frame);
     if (!peer || !fragment) return;
@@ -927,15 +980,18 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       pending = { count: fragment.count, isText: fragment.isText, parts: [], bytes: 0 };
       pendingById.set(fragment.messageId, pending);
     }
-    const bytes = pending.bytes + fragment.part.byteLength;
+    // `maxReassembledBytes` bounds what one peer can make us hold: the message itself, and
+    // every message of that peer being reassembled at the same time (normal and bulk lanes).
+    let held = fragment.part.byteLength;
+    for (const other of pendingById.values()) held += other.bytes;
     // The channel is ordered: anything out of sequence, empty or oversized is not ours to fix
-    if (fragment.index !== pending.parts.length || fragment.count !== pending.count || fragment.part.byteLength === 0 || bytes > this.flowControl.maxReassembledBytes) {
+    if (fragment.index !== pending.parts.length || fragment.count !== pending.count || fragment.part.byteLength === 0 || held > this.flowControl.maxReassembledBytes) {
       pendingById.delete(fragment.messageId);
       if (this.debug.enabled) console.debug("[p2play] fragmented message dropped from", from);
       return;
     }
     pending.parts.push(fragment.part);
-    pending.bytes = bytes;
+    pending.bytes += fragment.part.byteLength;
     if (pending.parts.length < pending.count) return;
     pendingById.delete(fragment.messageId);
     const whole = new Uint8Array(pending.bytes);

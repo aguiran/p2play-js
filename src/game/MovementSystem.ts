@@ -298,10 +298,11 @@ export class MovementSystem {
   private slide(local: PlayerState, previous: Position, others: PlayerState[]): void {
     const xz = this.cfg.groundAxes === "xz";
     const ground = (p: Position): [number, number] => (xz ? [p.x, p.z ?? 0] : [p.x, p.y]);
-    const height = (p: Position) => (xz ? p.y : p.z ?? 0);
-    const tolerance = this.collision.verticalTolerance ?? Number.POSITIVE_INFINITY;
-    const sameLevel = others.filter((o) => Math.abs(height(o.position) - height(local.position)) <= tolerance);
-    const [u, v] = slideAgainstCircles(ground(previous), ground(local.position), sameLevel.map((o) => ground(o.position)), this.cfg.playerRadius);
+    const from = ground(previous);
+    const to = ground(local.position);
+    // A step longer than `snapDistance` is a teleport, not a walk: nothing lies "on the way"
+    if (Math.hypot(to[0] - from[0], to[1] - from[1]) > this.cfg.snapDistance) return;
+    const [u, v] = slideAgainstCircles(from, to, others.map((o) => ground(o.position)), this.cfg.playerRadius);
     local.position.x = u;
     if (xz) local.position.z = v;
     else local.position.y = v;

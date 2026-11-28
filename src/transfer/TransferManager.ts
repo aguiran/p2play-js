@@ -82,10 +82,12 @@ export class TransferManager {
     this.options = {
       autoAccept: options.autoAccept ?? true,
       maxSizeBytes: options.maxSizeBytes ?? TRANSFER_MAX_SIZE_BYTES,
+      maxTotalBytes: 0,
       chunkBytes: options.chunkBytes,
       offerTimeoutMs: options.offerTimeoutMs ?? TRANSFER_OFFER_TIMEOUT_MS,
       keepPartialMs: options.keepPartialMs ?? TRANSFER_KEEP_PARTIAL_MS,
     };
+    this.options.maxTotalBytes = Math.max(this.options.maxSizeBytes, options.maxTotalBytes ?? 4 * this.options.maxSizeBytes);
     peers.registerFrameHandler(FRAME_TRANSFER_CONTROL, (from, frame) => this.handleControl(from, decodeTransferControl(frame)));
     peers.registerFrameHandler(FRAME_TRANSFER_CHUNK, (from, frame) => this.handleChunk(from, frame));
     this.unsubscribe = bus.on("peerLeave", (peerId: PlayerId) => this.handlePeerGone(peerId));
@@ -244,6 +246,8 @@ export class TransferManager {
       this.dropIncoming(transfer);
       transfer = undefined;
     }
+    // A transfer already known (re-offered, or resumed) is already counted
+    if (!transfer && !this.makeRoom(size)) return refuse("busy");
     const info: TransferInfo = { id, peerId: from, direction: "receive", size };
     if (typeof message.name === "string") info.name = message.name;
     if (typeof message.type === "string") info.type = message.type;
@@ -276,6 +280,23 @@ export class TransferManager {
     };
     if (this.options.autoAccept) offer.accept();
     this.emit("offer", offer);
+  }
+
+  /**
+   * Keep the memory peers can make us hold bounded: true when `bytes` more fit under
+   * `maxTotalBytes`, after forgetting interrupted transfers kept for a resume (oldest first)
+   * if that is what it takes.
+   */
+  private makeRoom(bytes: number): boolean {
+    let held = 0;
+    for (const transfer of this.incoming.values()) held += transfer.info.size;
+    for (const transfer of [...this.incoming.values()]) {
+      if (held + bytes <= this.options.maxTotalBytes) break;
+      if (transfer.state !== "paused") continue;
+      this.dropIncoming(transfer);
+      held -= transfer.info.size;
+    }
+    return held + bytes <= this.options.maxTotalBytes;
   }
 
   private completeIfDone(transfer: Incoming): void {

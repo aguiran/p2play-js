@@ -1,5 +1,5 @@
 import { ConflictResolver } from "./ConflictResolver.js";
-import { getAtPath, setAtPath } from "./pathUtils.js";
+import { applyAtPath, getAtPath } from "./pathUtils.js";
 import {
   ConflictResolution,
   DebugOptions,
@@ -65,11 +65,12 @@ export class StateManager {
 
   /**
    * Apply a set of path-based changes to the local state without emitting network traffic.
-   * Use together with broadcastDelta(paths) to propagate to peers.
+   * Use together with broadcastDelta(paths) to propagate to peers. A change whose value is
+   * `undefined` removes the key, here and on the peers that receive the delta.
    */
   setPathsValues(changes: Array<{ path: string; value: unknown }>): void {
     for (const change of changes) {
-      setAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+      applyAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
     }
   }
 

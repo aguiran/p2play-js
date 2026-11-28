@@ -41,16 +41,16 @@ describe('TransferManager', () => {
     const { a, A, B } = await setup();
     const data = pattern(10_000);
 
-    const transfer = A.tm.send('B', data, { id: 'pack-1', name: 'scenario.murdery', type: 'application/zip', meta: { v: 2 } });
+    const transfer = A.tm.send('B', data, { id: 'pack-1', name: 'level.pack', type: 'application/zip', meta: { v: 2 } });
     await transfer.done;
 
     expect(transfer).toMatchObject({ id: 'pack-1', peerId: 'B', size: 10_000, sentBytes: 10_000 });
     expect(B.offers.length).toBe(1);
-    expect(B.offers[0]).toMatchObject({ id: 'pack-1', peerId: 'A', direction: 'receive', size: 10_000, name: 'scenario.murdery', type: 'application/zip', meta: { v: 2 }, receivedBytes: 0 });
+    expect(B.offers[0]).toMatchObject({ id: 'pack-1', peerId: 'A', direction: 'receive', size: 10_000, name: 'level.pack', type: 'application/zip', meta: { v: 2 }, receivedBytes: 0 });
     expect(B.complete.length).toBe(1);
     expect(B.complete[0].data).toEqual(data);
-    expect(B.complete[0]).toMatchObject({ id: 'pack-1', peerId: 'A', direction: 'receive', size: 10_000, name: 'scenario.murdery' });
-    expect(A.complete).toEqual([{ id: 'pack-1', peerId: 'B', direction: 'send', size: 10_000, name: 'scenario.murdery', type: 'application/zip', meta: { v: 2 } }]);
+    expect(B.complete[0]).toMatchObject({ id: 'pack-1', peerId: 'A', direction: 'receive', size: 10_000, name: 'level.pack' });
+    expect(A.complete).toEqual([{ id: 'pack-1', peerId: 'B', direction: 'send', size: 10_000, name: 'level.pack', type: 'application/zip', meta: { v: 2 } }]);
     // Raw binary chunks, each within the message size limit
     const chunks = chunksOnWire(a);
     expect(chunks.length).toBeGreaterThan(10);
@@ -127,6 +127,40 @@ describe('TransferManager', () => {
     expect(() => A.tm.send('B', pattern(1), { id: '' })).toThrow('non-empty');
     expect(() => A.tm.send('B', pattern(1), { id: 'x'.repeat(300) })).toThrow('255 bytes');
     expect(a.pm.getPeerIds()).toEqual(['B']);
+  });
+
+  it('bounds what unfinished incoming transfers can hold, making room with interrupted ones first', async () => {
+    // Room for 250 announced bytes in all; each transfer may be 100 at most
+    const { a, b, A, B } = await setup({}, { chunkBytes: 50 }, { autoAccept: false, maxSizeBytes: 100, maxTotalBytes: 250 });
+    const t1 = A.tm.send('B', pattern(100), { id: 't1' });
+    const t2 = A.tm.send('B', pattern(100), { id: 't2' });
+    await tick();
+    // A third one does not fit while the first two are pending
+    await expect(A.tm.send('B', pattern(100), { id: 't3' }).done).rejects.toThrow('rejected: busy');
+    expect(B.offers.map((o) => o.id)).toEqual(['t1', 't2']);
+    // Offering a known transfer again is not counted twice
+    b.reliable.onmessage?.({ data: encodeTransferControl({ t: 'offer', id: 't2', size: 100 }).buffer as ArrayBuffer });
+    expect(B.offers.map((o) => o.id)).toEqual(['t1', 't2', 't2']);
+
+    // The sender goes away: both stay as interrupted transfers kept for a resume...
+    a.bus.emit('peerLeave', 'B');
+    b.bus.emit('peerLeave', 'A');
+    await expect(t1.done).rejects.toThrow('peer-left');
+    await expect(t2.done).rejects.toThrow('peer-left');
+    // ...and the oldest is forgotten when a new transfer needs the room
+    const t4 = A.tm.send('B', pattern(100), { id: 't4' });
+    await tick();
+    expect(B.offers.at(-1)!.id).toBe('t4');
+    expect([...(B.tm as any).incoming.keys()]).toEqual(['t2', 't4']);
+    B.offers.at(-1)!.accept();
+    await t4.done;
+    expect(B.complete.map((c) => c.id)).toEqual(['t4']);
+  });
+
+  it('the total bound is never lower than the size of one transfer, and defaults to four of them', async () => {
+    const { b } = await setup();
+    expect((new TransferManager(b.pm, b.bus, { maxSizeBytes: 100, maxTotalBytes: 10 }) as any).options.maxTotalBytes).toBe(100);
+    expect((new TransferManager(b.pm, b.bus, { maxSizeBytes: 100 }) as any).options.maxTotalBytes).toBe(400);
   });
 
   it('refuses the same transfer twice at the same time', async () => {

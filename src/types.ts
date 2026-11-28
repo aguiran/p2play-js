@@ -102,6 +102,11 @@ export interface PeerTimingOptions {
    * (unanswered offer, connection timeout or failure). Default: 1000.
    */
   offerRetryDelayMs?: number;
+  /**
+   * How long (ms) a peer elected host without holding the room's state waits for another peer
+   * to hand that state over, before treating its own state as the room's. Default: 2000.
+   */
+  stateHandoverTimeoutMs?: number;
 }
 
 export type PlayerId = string;
@@ -171,6 +176,13 @@ export interface ObjectTransferMessage extends NetMessageBase {
 export interface FullStateMessage extends NetMessageBase {
   t: "state_full";
   state: GlobalGameState;
+  /**
+   * Set by a host that does not hold the room's state yet (it just entered a room where others
+   * already were). Peers that hold the state do not apply it: they answer with their own.
+   */
+  unsynced?: boolean;
+  /** Set on the state sent in answer to an `unsynced` host. */
+  handover?: boolean;
 }
 
 export interface DeltaStateMessage extends NetMessageBase {
@@ -258,6 +270,13 @@ export interface TransferOptions {
   autoAccept?: boolean;
   /** Largest incoming transfer accepted (it is held in memory). Default: 67108864 (64 MiB). */
   maxSizeBytes?: number;
+  /**
+   * Upper bound for the announced sizes of all unfinished incoming transfers together (in
+   * progress, waiting for an answer, or kept for a resume): what peers can make this client hold
+   * in memory. An offer that does not fit first evicts interrupted transfers kept for a resume
+   * (oldest first), then is refused with "busy". Default: 4 × `maxSizeBytes`.
+   */
+  maxTotalBytes?: number;
   /** Upper bound for the size of a data chunk. Default: whatever fits in one message (`flowControl.maxMessageBytes`). */
   chunkBytes?: number;
   /** How long a sender waits for the receiver to accept or reject (ms). Default: 30000. */
@@ -299,7 +318,7 @@ export interface CompletedTransfer extends TransferInfo {
 }
 
 export interface FailedTransfer extends TransferProgress {
-  /** "peer-left", "rejected: <reason>", "cancelled", "timeout", "too-large", ... */
+  /** "peer-left", "rejected: <reason>" (e.g. "rejected: too-large", "rejected: busy"), "cancelled", "timeout", "send-failed", "disposed" */
   reason: string;
 }
 
@@ -347,7 +366,7 @@ export interface MovementOptions {
   worldBox?: WorldBox | ((player: PlayerState) => WorldBox | undefined);
   /**
    * Axes of the ground plane. "xy" (default): z is the third axis, as before. "xz": players walk
-   * on x/z and y is the vertical axis. Used by the "slide" collision mode and `verticalTolerance`.
+   * on x/z and y is the vertical axis. Used by the "slide" collision mode, which works in that plane.
    */
   groundAxes?: "xy" | "xz";
   /**
@@ -359,7 +378,12 @@ export interface MovementOptions {
   remoteMotion?: "extrapolate" | "smooth";
   /** "smooth" only: time constant (ms) of the glide towards the received position. Default: 100. */
   smoothingTimeMs?: number;
-  /** "smooth" only: beyond this distance the player jumps to the received position (teleport, room change). Default: no jump. */
+  /**
+   * Distance beyond which a move is a teleport rather than a walk (respawn, room change). With
+   * "smooth", a remote player further than this from its received position jumps to it instead
+   * of gliding. With the "slide" collision mode, a local step longer than this is not swept
+   * against the other players. Default: no limit.
+   */
   snapDistance?: number;
   /** Player-player collision behaviour. Default: `{ mode: "push" }`, as before. */
   collision?: CollisionOptions;
@@ -383,9 +407,10 @@ export interface CollisionOptions {
    * place rather than being squeezed between two players. "off": no player-player collision.
    */
   mode?: "push" | "slide" | "off";
-  /** "slide" only: players further apart than this on the vertical axis do not collide (other floor). Default: no limit. */
-  verticalTolerance?: number;
-  /** Return false for pairs that must not collide (different room, spectator...). */
+  /**
+   * Return false for pairs that must not collide: another room or floor, a spectator, a
+   * team-mate... Called with the local player and each other player, in every mode.
+   */
   filter?: (local: PlayerState, other: PlayerState) => boolean;
   /**
    * Called when a collision moved the local player, to check the corrected position against the

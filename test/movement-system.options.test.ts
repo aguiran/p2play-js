@@ -245,8 +245,9 @@ describe('MovementSystem collision options', () => {
     expect(state.players.B.position).toEqual({ x: 0, y: 0 });
   });
 
-  it('"slide" works on the x/z ground and ignores players on another floor', () => {
-    const cfg: MovementOptions = { playerRadius: 0.3, groundAxes: 'xz', collision: { mode: 'slide', verticalTolerance: 1 } };
+  it('"slide" works on the x/z ground, and the filter leaves out players on another floor', () => {
+    const sameFloor = (a: PlayerState, b: PlayerState) => Math.abs(a.position.y - b.position.y) <= 1;
+    const cfg: MovementOptions = { playerRadius: 0.3, groundAxes: 'xz', collision: { mode: 'slide', filter: sameFloor } };
     const { state, ms } = world({ me: { position: { x: -2, y: 0, z: 0 } }, B: { position: { x: 0, y: 0, z: 0 } }, upstairs: { position: { x: -1, y: 3, z: 0 } } }, cfg, 'me');
     ms.resolveCollisions();
     state.players.me.position = { x: -0.2, y: 0, z: 0 };
@@ -255,6 +256,22 @@ describe('MovementSystem collision options', () => {
     expect(state.players.me.position.x).toBeCloseTo(-0.6);
     expect(state.players.me.position.y).toBe(0);
     expect(state.players.me.position.z).toBeCloseTo(0);
+  });
+
+  it('"slide" does not sweep a step longer than snapDistance (teleport)', () => {
+    const cfg: MovementOptions = { playerRadius: 8, snapDistance: 50, collision: { mode: 'slide' } };
+    const { state, ms } = world({ me: { position: { x: -100, y: 0 } }, B: { position: { x: 0, y: 0 } } }, cfg, 'me');
+    ms.resolveCollisions();
+    // Teleported to the other side of B: B is not "on the way"
+    state.players.me.position = { x: 100, y: 0 };
+    ms.resolveCollisions();
+    expect(state.players.me.position).toEqual({ x: 100, y: 0 });
+    // A walk from there is swept again
+    state.players.me.position = { x: 60, y: 0 };
+    ms.resolveCollisions();
+    state.players.me.position = { x: 10, y: 0 };
+    ms.resolveCollisions();
+    expect(state.players.me.position.x).toBeCloseTo(16);
   });
 
   it('"slide" without a z coordinate treats the ground as z = 0', () => {

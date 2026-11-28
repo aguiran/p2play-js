@@ -165,7 +165,9 @@
           reconnect: true,
           reconnectOptions: { baseMs: 1000, maxMs: 15000 },
           onError(code) {
-            log(`[signaling error] ${code}`);
+            log(code === 'duplicate_id'
+              ? '[signaling] this player id is already connected in this room (another tab or device): this one stays alone'
+              : `[signaling error] ${code}`);
           },
         });
 

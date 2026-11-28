@@ -32,13 +32,27 @@ export interface QueueChannel {
 
 interface Entry {
   parts: Array<string | ArrayBuffer>;
+  /** Size of each part in bytes, as counted by the channel's `bufferedAmount` */
+  sizes: number[];
   next: number;
-  bytes: number;
   resolve: () => void;
   reject: (error: Error) => void;
 }
 
-const sizeOf = (part: string | ArrayBuffer) => (typeof part === "string" ? part.length : part.byteLength);
+/** UTF-8 length of a string, without allocating the encoded copy. */
+function utf8Length(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code < 0xdc00 && i + 1 < text.length) { bytes += 4; i++; } // surrogate pair
+    else bytes += 3;
+  }
+  return bytes;
+}
+
+const sizeOf = (part: string | ArrayBuffer) => (typeof part === "string" ? utf8Length(part) : part.byteLength);
 
 export class ReliableSendQueue {
   private lanes: Record<SendLane, Entry[]> = { normal: [], bulk: [] };
@@ -61,9 +75,9 @@ export class ReliableSendQueue {
    */
   enqueue(parts: Array<string | ArrayBuffer>, lane: SendLane = "normal"): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      const bytes = parts.reduce((total, part) => total + sizeOf(part), 0);
-      this.lanes[lane].push({ parts, next: 0, bytes, resolve, reject });
-      this.queuedBytes += bytes;
+      const sizes = parts.map(sizeOf);
+      this.lanes[lane].push({ parts, sizes, next: 0, resolve, reject });
+      this.queuedBytes += sizes.reduce((total, size) => total + size, 0);
       this.pump();
     });
   }
@@ -107,8 +121,8 @@ export class ReliableSendQueue {
           entry.reject(error instanceof Error ? error : new Error(String(error)));
           continue;
         }
+        this.queuedBytes -= entry.sizes[entry.next];
         entry.next++;
-        this.queuedBytes -= sizeOf(part);
         if (entry.next === entry.parts.length) {
           entries.shift();
           entry.resolve();
@@ -128,7 +142,7 @@ export class ReliableSendQueue {
 
   private remainingBytes(entry: Entry): number {
     let bytes = 0;
-    for (let i = entry.next; i < entry.parts.length; i++) bytes += sizeOf(entry.parts[i]);
+    for (let i = entry.next; i < entry.sizes.length; i++) bytes += entry.sizes[i];
     return bytes;
   }
 

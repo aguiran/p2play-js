@@ -1,5 +1,5 @@
 import { ConflictResolution, GlobalGameState, NetMessage, StateDelta } from "../types.js";
-import { setAtPath } from "./pathUtils.js";
+import { applyAtPath } from "./pathUtils.js";
 
 export class ConflictResolver {
   constructor(_mode: ConflictResolution) {}
@@ -44,7 +44,7 @@ export class ConflictResolver {
 
   applyDelta(current: GlobalGameState, delta: StateDelta) {
     for (const change of delta.changes) {
-      setAtPath(current as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+      applyAtPath(current as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
     }
     current.tick = Math.max(current.tick, delta.tick);
   }
