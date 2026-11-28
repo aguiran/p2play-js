@@ -53,6 +53,16 @@ export class StateManager {
   }
 
   /**
+   * Forget the last sequence number seen from a peer. Sequence numbers are only monotonic
+   * within one session of the sender: a peer that comes back under the same id (page reload,
+   * reconnection) starts again at 1, and its first messages would otherwise be dropped as
+   * "stale" until its counter caught up with the previous session.
+   */
+  resetPeerSequence(peerId: PlayerId): void {
+    this.lastAppliedSeq.delete(peerId);
+  }
+
+  /**
    * Apply a set of path-based changes to the local state without emitting network traffic.
    * Use together with broadcastDelta(paths) to propagate to peers.
    */

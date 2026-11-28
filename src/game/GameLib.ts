@@ -84,6 +84,9 @@ export class P2PGameLibrary {
     // race with the joiner's announcePresence on the unreliable channel
     // (overwriting the real position on other peers).
     this.unsubs.push(this.bus.on("peerJoin", (peerId: PlayerId) => {
+      // New connection, possibly a new session of that player (page reload under the
+      // same id): its sequence numbers start again, forget the ones seen before.
+      this.state.resetPeerSequence(peerId);
       // micro-task to let hostChange propagate first
       setTimeout(() => {
         if (this.disposed) return;
@@ -112,6 +115,7 @@ export class P2PGameLibrary {
 
     // Cleanup option: if we are the host, remove the leaving player and broadcast
     this.unsubs.push(this.bus.on("peerLeave", (peerId: PlayerId) => {
+      this.state.resetPeerSequence(peerId);
       const hostId = this.peers.getHostId();
       if (hostId && hostId === this.localId && this.options.cleanupOnPeerLeave) {
         const st = this.state.getState();
