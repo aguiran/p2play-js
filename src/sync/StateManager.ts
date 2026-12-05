@@ -12,7 +12,7 @@ import {
   StateDelta,
 } from "../types.js";
 import { EventBus } from "../events/EventBus.js";
-import { isValidNetMessage } from "../net/netMessageGuards.js";
+import { isValidNetMessage, readRotation } from "../net/netMessageGuards.js";
 
 export class StateManager {
   private state: GlobalGameState;
@@ -128,7 +128,11 @@ export class StateManager {
     switch (msg.t) {
       case "move": {
         const accepted = this.resolver.resolveMove(this.state, msg);
-        if (accepted) this.bus.emit("playerMove", msg.from, msg.position);
+        if (accepted) {
+          const rotation = readRotation(msg.rotation);
+          if (rotation) this.bus.emit("playerMove", msg.from, msg.position, rotation);
+          else this.bus.emit("playerMove", msg.from, msg.position);
+        }
         break;
       }
       case "inventory": {

@@ -326,9 +326,20 @@ export class P2PGameLibrary {
   }
 
   // Movement API
-  broadcastMove(selfId: PlayerId, position: { x: number; y: number; z?: number }, velocity?: { x: number; y: number; z?: number }) {
+  /**
+   * Send the local player's position, with its velocity and its orientation (`rotation`: Euler
+   * angles in radians, axis order chosen by the game) when given. Sending the same position with
+   * a new rotation is a valid update (a player who stops and turns).
+   */
+  broadcastMove(
+    selfId: PlayerId,
+    position: { x: number; y: number; z?: number },
+    velocity?: { x: number; y: number; z?: number },
+    rotation?: { x: number; y: number; z: number }
+  ) {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
     const msg: MoveMessage = { t: "move", from: selfId, ts: performance.now(), seq: this.nextSeq(selfId), position, velocity };
+    if (rotation !== undefined) msg.rotation = { x: rotation.x, y: rotation.y, z: rotation.z };
     this.applyLocalAndBroadcast(msg);
   }
 

@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - 2026-12-05
+
+The new feature is opt-in: games that never send a rotation behave exactly as before. The test suite of 0.4.0 passes unmodified against this version, and the public type declarations only gain members.
+
+### Added
+- **Player orientation in moves:** `broadcastMove(selfId, position, velocity?, rotation?)` takes an optional `rotation` (`{ x, y, z }`, Euler angles in radians), carried by `MoveMessage.rotation` and kept in `PlayerState.rotation`. The library only carries and smooths the angles; the axis order is the game's choice (e.g. three.js default `"XYZ"`), and a game that only turns around its vertical axis sends just that angle. Sending the same position with a new rotation is a valid update (a player who stops and turns). Receivers keep a rotation only when its three angles are finite numbers: a malformed one is ignored without dropping the position. As for the position, only the sender's own player is turned.
+- **Smoothed rotation:** with the default remote motion the received rotation is applied at once. With `remoteMotion: "smooth"`, each angle turns towards the received one by the shortest way across ±π, with the same `smoothingTimeMs` as the position; `getState()` exposes the displayed angles, which settle on the received ones. A teleport beyond `snapDistance` turns the player at once.
+- The `playerMove` event receives the rotation as an optional third argument when the move carried a valid one.
+- Exported helper `shortestAngleDelta(from, to)`.
+
+### Compatibility
+- No API removed or renamed; `broadcastMove` keeps its three-argument form, and a move without a rotation has no `rotation` field on the wire.
+- Peers older than 0.5.0 ignore the field: they keep moving the player without turning it.
+
 ## [0.4.0] - 2026-11-28
 
 New features are opt-in: defaults and existing behaviour are unchanged, except for the fixes below. The test suites of 0.3.0 and 0.3.1 pass unmodified against this version, and the public type declarations only gain members.
