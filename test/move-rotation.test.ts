@@ -36,14 +36,49 @@ describe('move rotation: sending and receiving', () => {
     game.stop();
   });
 
-  it('a move without rotation has no rotation field and keeps the previous rotation', async () => {
+  it('a move without rotation has no rotation field until the player has one, then carries the last one', async () => {
     const { game, sent } = await gameWithPeer();
     game.broadcastMove('A', { x: 1, y: 2 }, { x: 1, y: 0 });
     expect('rotation' in sent().at(-1)).toBe(false);
     expect(game.getState().players.A.rotation).toBeUndefined();
     game.broadcastMove('A', { x: 1, y: 2 }, undefined, { x: 0, y: 1, z: 0 });
     game.broadcastMove('A', { x: 3, y: 2 });
+    expect(sent().at(-1).rotation).toEqual({ x: 0, y: 1, z: 0 });
     expect(game.getState().players.A.rotation).toEqual({ x: 0, y: 1, z: 0 });
+    game.stop();
+  });
+
+  it('a queued move that replaces another (coalesce-moves) keeps the rotation', async () => {
+    const { game } = await gameWithPeer();
+    const peerB = ((game as any).peers as PeerManager).getPeer('B')!;
+    (peerB.dcUnreliable as unknown as FakeDataChannel).bufferedAmount = 10_000_000;
+    game.broadcastMove('A', { x: 1, y: 0 }, undefined, { x: 0, y: 1.5, z: 0 });
+    game.broadcastMove('A', { x: 2, y: 0 });
+    const queued = ((peerB as any).outboxUnreliable as string[]).map((s) => JSON.parse(s)).filter((m) => m.t === 'move');
+    expect(queued).toHaveLength(1);
+    expect(queued[0].position).toEqual({ x: 2, y: 0 });
+    expect(queued[0].rotation).toEqual({ x: 0, y: 1.5, z: 0 });
+    game.stop();
+  });
+
+  it('announcePresence carries the last rotation once the player has one', async () => {
+    const { game, sent } = await gameWithPeer();
+    game.announcePresence('A', { x: 0, y: 0 });
+    expect('rotation' in sent().at(-1)).toBe(false);
+    game.broadcastMove('A', { x: 1, y: 0 }, undefined, { x: 0, y: -2, z: 0 });
+    game.announcePresence('A', { x: 1, y: 0 });
+    expect(sent().at(-1).rotation).toEqual({ x: 0, y: -2, z: 0 });
+    game.stop();
+  });
+
+  it('a null or malformed rotation given to broadcastMove counts as none', async () => {
+    const { game, sent } = await gameWithPeer();
+    expect(() => game.broadcastMove('A', { x: 1, y: 0 }, undefined, null)).not.toThrow();
+    expect('rotation' in sent().at(-1)).toBe(false);
+    game.broadcastMove('A', { x: 1, y: 0 }, undefined, { x: 0, y: 0.5, z: 0 });
+    game.broadcastMove('A', { x: 1, y: 0 }, undefined, { x: 0, y: Number.NaN, z: 0 });
+    expect(sent().at(-1).rotation).toEqual({ x: 0, y: 0.5, z: 0 });
+    expect(game.getState().players.A.rotation).toEqual({ x: 0, y: 0.5, z: 0 });
     game.stop();
   });
 
