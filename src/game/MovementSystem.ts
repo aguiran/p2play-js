@@ -1,13 +1,37 @@
 import { EventBus } from "../events/EventBus.js";
 import { CollisionOptions, GlobalGameState, MovementOptions, PlayerId, PlayerState, WorldBox } from "../types.js";
+import { readRotation } from "../net/netMessageGuards.js";
 
 type Position = PlayerState["position"];
+type Rotation = NonNullable<PlayerState["rotation"]>;
 
 interface RemoteTarget {
   /** Last position received from the network */
   position: Position;
   /** Reception time (ms, same clock as `tick(now)`) */
   receivedAt: number;
+}
+
+/**
+ * Signed angle (radians) to turn by to go from `from` to `to` the shortest way, in [-π, π):
+ * from 3 rad to -3 rad is +0.28 rad across ±π, not -6 rad.
+ */
+export function shortestAngleDelta(from: number, to: number): number {
+  const fullTurn = 2 * Math.PI;
+  let delta = (to - from) % fullTurn;
+  if (delta >= Math.PI) delta -= fullTurn;
+  else if (delta < -Math.PI) delta += fullTurn;
+  return delta;
+}
+
+/**
+ * One smoothing step of an angle towards `target`, by the shortest way. The result is expressed
+ * next to `target` (within π of it) and equals it exactly once reached, so that a player who
+ * keeps turning never piles up whole turns in the displayed value.
+ */
+function turnTowards(shown: number, target: number, blend: number): number {
+  const remaining = shortestAngleDelta(shown, target) * (1 - blend);
+  return Math.abs(remaining) <= 1e-9 ? target : target - remaining;
 }
 
 /** Where a move from `from` to `to` ends against one disc: stopped at its edge, keeping the motion along it. */
@@ -79,6 +103,9 @@ export class MovementSystem {
   /** "smooth" mode: what the network last said, and what is shown, per remote player */
   private targets: Map<PlayerId, RemoteTarget> = new Map();
   private displayed: Map<PlayerId, Position> = new Map();
+  /** "smooth" mode: last received and displayed rotation, per remote player that sends one */
+  private rotationTargets: Map<PlayerId, Rotation> = new Map();
+  private displayedRotation: Map<PlayerId, Rotation> = new Map();
   private lastSmoothTs: number | undefined;
   /** "slide" mode: where the local player stood after the previous collision pass */
   private lastLocalPosition: Position | undefined;
@@ -102,12 +129,12 @@ export class MovementSystem {
     this.worldBox = cfg.worldBox;
     this.collision = cfg.collision ?? {};
 
-    this.unsubs.push(this.bus.on("playerMove", (playerId: PlayerId) => {
+    this.unsubs.push(this.bus.on("playerMove", (playerId: PlayerId, _position: Position, rotation?: Rotation) => {
       try {
         const now = performance.now();
         this.lastMoveTsByPlayer.set(playerId, now);
         this.lastFrameTsByPlayer.set(playerId, now);
-        if (this.cfg.remoteMotion === "smooth") this.receiveRemotePosition(playerId, now);
+        if (this.cfg.remoteMotion === "smooth") this.receiveRemotePosition(playerId, now, false, rotation);
       } catch (error) {
         console.warn(`Failed to update movement timestamps for player ${playerId}:`, error);
       }
@@ -121,6 +148,8 @@ export class MovementSystem {
       this.unsubs.push(this.bus.on("peerLeave", (playerId: PlayerId) => {
         this.targets.delete(playerId);
         this.displayed.delete(playerId);
+        this.rotationTargets.delete(playerId);
+        this.displayedRotation.delete(playerId);
       }));
     }
   }
@@ -132,6 +161,8 @@ export class MovementSystem {
     this.lastFrameTsByPlayer.clear();
     this.targets.clear();
     this.displayed.clear();
+    this.rotationTargets.clear();
+    this.displayedRotation.clear();
   }
 
   /** Clamp a position to the configured world: `worldBox` when set, the legacy 0-based `worldBounds` otherwise. */
@@ -155,23 +186,48 @@ export class MovementSystem {
     return Math.max(-this.cfg.maxSpeed, Math.min(this.cfg.maxSpeed, value));
   }
 
-  /** "smooth" mode: the state holds a freshly received position; keep it as the target and show the glide instead. */
-  private receiveRemotePosition(playerId: PlayerId, now: number, fromSync = false): void {
+  /**
+   * "smooth" mode: the state holds a freshly received position (and maybe rotation); keep it as
+   * the target and show the glide instead. `rotation` is the one the move carried; after a state
+   * sync, the rotation found in the state is used.
+   */
+  private receiveRemotePosition(playerId: PlayerId, now: number, fromSync = false, rotation?: Rotation): void {
     if (playerId === this.localId()) return;
     const player = this.state().players[playerId];
     if (!player) return;
     const received = { ...player.position };
     const shown = this.displayed.get(playerId);
+    let jumped = false;
     // A state sync that left this player where it is shown carries no new position
-    if (fromSync && shown && shown.x === received.x && shown.y === received.y && (shown.z ?? 0) === (received.z ?? 0)) return;
-    this.targets.set(playerId, { position: received, receivedAt: now });
-    const distance = shown ? Math.hypot(received.x - shown.x, received.y - shown.y, (received.z ?? 0) - (shown.z ?? 0)) : 0;
-    if (!shown || distance > this.cfg.snapDistance) {
-      // First sighting, or too far to glide: jump
-      this.displayed.set(playerId, received);
+    const unchanged = fromSync && shown && shown.x === received.x && shown.y === received.y && (shown.z ?? 0) === (received.z ?? 0);
+    if (!unchanged) {
+      this.targets.set(playerId, { position: received, receivedAt: now });
+      const distance = shown ? Math.hypot(received.x - shown.x, received.y - shown.y, (received.z ?? 0) - (shown.z ?? 0)) : 0;
+      if (!shown || distance > this.cfg.snapDistance) {
+        // First sighting, or too far to glide: jump
+        this.displayed.set(playerId, received);
+        jumped = true;
+      } else {
+        player.position = { ...shown };
+      }
+    }
+    const receivedRotation = fromSync ? readRotation(player.rotation) : rotation;
+    if (receivedRotation) this.receiveRemoteRotation(player, receivedRotation, fromSync, jumped);
+  }
+
+  /** "smooth" mode: same as the position, for the rotation; a teleport turns the player at once too. */
+  private receiveRemoteRotation(player: PlayerState, received: Rotation, fromSync: boolean, jump: boolean): void {
+    const shown = this.displayedRotation.get(player.id);
+    if (!shown || jump) {
+      this.displayedRotation.set(player.id, { ...received });
+      this.rotationTargets.set(player.id, { ...received });
+      player.rotation = { ...received };
       return;
     }
-    player.position = { ...shown };
+    // A state sync that left this player turned as it is shown carries no new rotation
+    if (fromSync && shown.x === received.x && shown.y === received.y && shown.z === received.z) return;
+    this.rotationTargets.set(player.id, { ...received });
+    player.rotation = { ...shown };
   }
 
   /** "smooth" mode: glide every remote player towards its target, prolonged along its velocity. */
@@ -198,6 +254,19 @@ export class MovementSystem {
       if (target.position.z === undefined && shown.z === undefined) delete next.z;
       this.displayed.set(playerId, next);
       player.position = { ...next };
+    }
+    // Rotation: each angle turns towards the received one by the shortest way, no extrapolation
+    for (const [playerId, target] of this.rotationTargets) {
+      const player = players[playerId];
+      const shown = this.displayedRotation.get(playerId);
+      if (!player || !shown) continue;
+      const next = {
+        x: turnTowards(shown.x, target.x, blend),
+        y: turnTowards(shown.y, target.y, blend),
+        z: turnTowards(shown.z, target.z, blend),
+      };
+      this.displayedRotation.set(playerId, next);
+      player.rotation = { ...next };
     }
   }
 

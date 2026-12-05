@@ -1,10 +1,11 @@
 import { ConflictResolution, GlobalGameState, NetMessage, StateDelta } from "../types.js";
 import { applyAtPath } from "./pathUtils.js";
+import { readRotation } from "../net/netMessageGuards.js";
 
 export class ConflictResolver {
   constructor(_mode: ConflictResolution) {}
 
-  // Movement: each sender owns updates for their own position/velocity.
+  // Movement: each sender owns updates for their own position/velocity/rotation.
   resolveMove(current: GlobalGameState, msg: NetMessage): boolean {
     if (msg.t !== "move") return false;
     // Last-writer-wins by per-sender sequence (checked in StateManager)
@@ -13,6 +14,9 @@ export class ConflictResolver {
     // Message ordering is enforced in StateManager via per-sender sequence.
     if (msg.position) player.position = { ...player.position, ...msg.position };
     if (msg.velocity) player.velocity = { ...player.velocity, ...msg.velocity };
+    // Optional orientation: kept only when well-formed; a bad one leaves the previous rotation
+    const rotation = readRotation(msg.rotation);
+    if (rotation) player.rotation = rotation;
     return true;
   }
 

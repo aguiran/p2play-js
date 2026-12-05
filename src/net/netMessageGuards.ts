@@ -32,3 +32,16 @@ export function isValidNetMessage(msg: unknown): msg is NetMessage {
       return false;
   }
 }
+
+/**
+ * The rotation carried by a move, if it is usable: an object whose x, y and z are all finite
+ * numbers (Euler angles in radians). Anything else gives `undefined`, so that a malformed
+ * rotation is ignored without dropping the rest of the move. Returns a fresh copy.
+ */
+export function readRotation(value: unknown): { x: number; y: number; z: number } | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const { x, y, z } = value as Record<string, unknown>;
+  if (typeof x !== "number" || typeof y !== "number" || typeof z !== "number") return undefined;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
+  return { x, y, z };
+}

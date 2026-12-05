@@ -115,6 +115,12 @@ export interface PlayerState {
   id: PlayerId;
   position: { x: number; y: number; z?: number };
   velocity?: { x: number; y: number; z?: number };
+  /**
+   * Orientation as Euler angles in radians, optional. The library only carries and smooths the
+   * three angles; the axis order is the game's choice (e.g. three.js default "XYZ"). A game that
+   * only turns around the vertical axis sends that one (e.g. `{ x: 0, y: angle, z: 0 }`).
+   */
+  rotation?: { x: number; y: number; z: number };
 }
 
 export interface InventoryItem {
@@ -160,6 +166,8 @@ export interface MoveMessage extends NetMessageBase {
   t: "move";
   position: { x: number; y: number; z?: number };
   velocity?: { x: number; y: number; z?: number };
+  /** Euler angles in radians (see `PlayerState.rotation`). Ignored by receivers unless x, y and z are all finite numbers. */
+  rotation?: { x: number; y: number; z: number };
 }
 
 export interface InventoryUpdateMessage extends NetMessageBase {
@@ -214,7 +222,8 @@ export interface NetMessageMeta {
 }
 
 export type EventHandlerMap = {
-  playerMove: (playerId: PlayerId, position: { x: number; y: number; z?: number }) => void;
+  /** `rotation` is passed only when the move carried a valid one (as received, not smoothed). */
+  playerMove: (playerId: PlayerId, position: { x: number; y: number; z?: number }, rotation?: { x: number; y: number; z: number }) => void;
   inventoryUpdate: (playerId: PlayerId, inventory: InventoryItem[]) => void;
   objectTransfer: (fromPlayer: PlayerId, toPlayer: PlayerId, item: InventoryItem) => void;
   stateSync: (state: GlobalGameState) => void;
@@ -373,15 +382,17 @@ export interface MovementOptions {
    * How remote players move between two updates. "extrapolate" (default): the received position
    * is applied at once, then prolonged along the velocity. "smooth": the displayed position
    * glides towards the received one (prolonged along the velocity for `extrapolationMs` at most)
-   * and `getState()` exposes that displayed position.
+   * and `getState()` exposes that displayed position. A received `rotation` is applied at once
+   * with "extrapolate"; with "smooth", each angle turns towards the received one by the shortest
+   * way (across ±π) with the same `smoothingTimeMs`, and `getState()` exposes the displayed angles.
    */
   remoteMotion?: "extrapolate" | "smooth";
-  /** "smooth" only: time constant (ms) of the glide towards the received position. Default: 100. */
+  /** "smooth" only: time constant (ms) of the glide towards the received position (and rotation). Default: 100. */
   smoothingTimeMs?: number;
   /**
    * Distance beyond which a move is a teleport rather than a walk (respawn, room change). With
    * "smooth", a remote player further than this from its received position jumps to it instead
-   * of gliding. With the "slide" collision mode, a local step longer than this is not swept
+   * of gliding (its rotation too). With the "slide" collision mode, a local step longer than this is not swept
    * against the other players. Default: no limit.
    */
   snapDistance?: number;

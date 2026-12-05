@@ -66,7 +66,7 @@ await multiplayer.start();
 
 // Mutation events fire on the sender and on receiving peers (since v0.2.1),
 // so the same handler can drive every UI in the room.
-multiplayer.on("playerMove", (playerId, pos) => {});
+multiplayer.on("playerMove", (playerId, pos, rotation) => {}); // rotation: only when the move carried one
 multiplayer.on("inventoryUpdate", (playerId, items) => {});
 multiplayer.on("objectTransfer", (from, to, item) => {});
 multiplayer.on("stateSync", (full) => {});
@@ -87,6 +87,8 @@ multiplayer.on("hostChange", (hostId) => {
 
 ```ts
 multiplayer.broadcastMove("playerA", { x: 10, y: 5, z: 0 }, { x: 1, y: 0, z: 0 });
+// Optional orientation (Euler angles in radians, since v0.5.0)
+multiplayer.broadcastMove("playerA", { x: 10, y: 5, z: 0 }, { x: 1, y: 0, z: 0 }, { x: 0, y: Math.PI / 2, z: 0 });
 
 multiplayer.updateInventory("playerA", [{ id: "potion", type: "heal", quantity: 1 }]);
 
@@ -263,6 +265,31 @@ const multiplayer = new P2PGameLibrary({
 - `validatePosition` is called only when a collision moved the local player. Return another position, `false` to send the player back to where it was before the move, or nothing to accept.
 - `slideAgainstCircles(previous, wanted, others, radius)` is exported for applications that run their own movement loop.
 
+### Player orientation (rotation)
+
+Since `v0.5.0`, a move can carry the player's orientation, so that remote peers see the player facing the same way. `broadcastMove` takes it as an optional fourth argument; nothing changes for games that never send one.
+
+```ts
+// Euler angles in radians. The library only carries and smooths the three angles:
+// the axis order is your choice (e.g. three.js default "XYZ").
+multiplayer.broadcastMove(selfId, position, velocity, { x: 0, y: heading, z: 0 });
+
+// A player who stops and turns: same position, new rotation
+multiplayer.broadcastMove(selfId, position, { x: 0, y: 0, z: 0 }, { x: 0, y: newHeading, z: 0 });
+
+// On every peer
+const { rotation } = multiplayer.getState().players[playerId]; // { x, y, z } | undefined
+if (rotation) mesh.rotation.set(rotation.x, rotation.y, rotation.z);
+```
+
+- A game that only turns around its vertical axis sends just that angle (`{ x: 0, y: angle, z: 0 }` with `groundAxes: "xz"`).
+- `PlayerState.rotation` and `MoveMessage.rotation` are optional `{ x, y, z }`. A move without a rotation keeps the last one received; the local player's rotation is applied at once when it sends it.
+- Receivers keep a rotation only when `x`, `y` and `z` are all finite numbers. A malformed one is ignored and the rest of the move (position, velocity) is still applied. As for the position, a peer can only turn its own player.
+- Default remote motion: the received rotation is applied at once. With `remoteMotion: "smooth"`, each angle turns towards the received one by the shortest way (from 3 rad to -3 rad it turns 0.28 rad across ±π, not 6 rad back), with the same `smoothingTimeMs` as the position, and `getState()` exposes the displayed angles. A displayed angle is kept within π of the received one, so it can briefly lie outside ±π (an equivalent angle); it equals the received value once settled. A teleport (beyond `snapDistance`) turns the player at once too. There is no angular extrapolation.
+- The `playerMove` event receives the rotation as a third argument when the move carried a valid one (as received, not smoothed).
+- `shortestAngleDelta(from, to)` is exported for games that smooth angles themselves.
+- Peers older than `v0.5.0` ignore the field: they keep moving the player without turning it.
+
 ### Selective peer voice (talk / listen)
 
 Since `v0.3.0`, the library supports selective peer-to-peer audio on the **same** `RTCPeerConnection`s used for DataChannels, via standard SDP renegotiation. No second connection per pair, no media server, and **zero signaling changes**: renegotiation reuses the existing `desc`/`ice` envelopes, so custom `SignalingAdapter` implementations and the reference WS server keep working as-is.
@@ -352,6 +379,7 @@ Tip: deploy a TURN server (e.g., coturn) if your users are often behind strict n
 
 - `MovementSystem` applies light interpolation and capped extrapolation from `velocity`.
 - 2D/3D support: positions/velocities accept an optional `z`. Use `worldBounds.depth` to constrain Z.
+- Optional orientation: `rotation` (Euler angles in radians), applied at once or smoothed by the shortest way with `remoteMotion: "smooth"`; see "Player orientation (rotation)" above.
 - Simplified collision resolution: circles (2D) or spheres (3D). Resolution is local-only: only the local player is nudged away from overlaps, remote positions are not mutated locally.
 
 #### Movement configuration
@@ -586,7 +614,7 @@ Since `v0.2.1`, mutation events fire on the sender and on receiving peers (the s
 
 | Event            | Signature                                          | Description              |
 |------------------|----------------------------------------------------|--------------------------|
-| playerMove       | (playerId, position)                               | Movement applied (sender + receivers) |
+| playerMove       | (playerId, position, rotation?)                    | Movement applied (sender + receivers); `rotation` only when the move carried a valid one |
 | inventoryUpdate  | (playerId, items)                                  | Inventory updated (sender + receivers) |
 | objectTransfer   | (from, to, item)                                   | Object transferred (sender + receivers) |
 | sharedPayload    | (from, payload, channel?)                          | Generic payload (sender for `broadcastPayload`; receiver for `sendPayload`; local emit for self-targeted `sendPayload`) |
