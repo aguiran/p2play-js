@@ -15,7 +15,8 @@ The new feature is opt-in: games that never send a rotation behave exactly as be
 - Exported helper `shortestAngleDelta(from, to)`.
 
 ### Compatibility
-- No API removed or renamed; `broadcastMove` keeps its three-argument form, and a move without a rotation has no `rotation` field on the wire.
+- No API removed or renamed; `broadcastMove` keeps its three-argument form. A game that never sends a rotation sends exactly the same moves as in 0.4.0 (no `rotation` field on the wire).
+- Once a player has a rotation, every move it sends (`broadcastMove` without rotation, `announcePresence`) carries the last one, so that a move replacing a queued one under backpressure, or following a lost one, never loses the orientation. `null` or a malformed rotation passed to `broadcastMove` counts as none.
 - Peers older than 0.5.0 ignore the field: they keep moving the player without turning it.
 
 ## [0.4.0] - 2026-11-28

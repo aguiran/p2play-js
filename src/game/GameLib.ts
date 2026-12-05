@@ -6,7 +6,7 @@ import { VoiceManager } from "../voice/VoiceManager.js";
 import { TransferManager } from "../transfer/TransferManager.js";
 import { MovementSystem } from "./MovementSystem.js";
 import { toArrayBuffer, toBytes } from "../net/frames.js";
-import { isValidNetMessage } from "../net/netMessageGuards.js";
+import { isValidNetMessage, readRotation } from "../net/netMessageGuards.js";
 import { STATE_HANDOVER_TIMEOUT_MS } from "../defaults.js";
 import {
   BinarySendOptions,
@@ -329,24 +329,36 @@ export class P2PGameLibrary {
   /**
    * Send the local player's position, with its velocity and its orientation (`rotation`: Euler
    * angles in radians, axis order chosen by the game) when given. Sending the same position with
-   * a new rotation is a valid update (a player who stops and turns).
+   * a new rotation is a valid update (a player who stops and turns). Once the player has a
+   * rotation, a move sent without one carries the last one: a move that replaces a queued one
+   * (backpressure) or that follows a lost one never loses the orientation. A rotation that is not
+   * three finite numbers (or `null`) counts as no rotation.
    */
   broadcastMove(
     selfId: PlayerId,
     position: { x: number; y: number; z?: number },
     velocity?: { x: number; y: number; z?: number },
-    rotation?: { x: number; y: number; z: number }
+    rotation?: { x: number; y: number; z: number } | null
   ) {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
     const msg: MoveMessage = { t: "move", from: selfId, ts: performance.now(), seq: this.nextSeq(selfId), position, velocity };
-    if (rotation !== undefined) msg.rotation = { x: rotation.x, y: rotation.y, z: rotation.z };
+    const turned = readRotation(rotation) ?? this.lastRotation(selfId);
+    if (turned) msg.rotation = turned;
     this.applyLocalAndBroadcast(msg);
+  }
+
+  /** The local player's current rotation (a copy), if it has one. */
+  private lastRotation(selfId: PlayerId): { x: number; y: number; z: number } | undefined {
+    return readRotation(this.state.getState().players[selfId]?.rotation);
   }
 
   // Presence API: ensure local player exists (or update position) and broadcast a move to announce presence
   announcePresence(selfId: PlayerId, position: { x: number; y: number; z?: number } = { x: 0, y: 0 }) {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
     const msg: MoveMessage = { t: "move", from: selfId, ts: performance.now(), seq: this.nextSeq(selfId), position };
+    // Same rule as broadcastMove: a player that has a rotation keeps announcing it
+    const turned = this.lastRotation(selfId);
+    if (turned) msg.rotation = turned;
     this.applyLocalAndBroadcast(msg);
   }
 
