@@ -3,6 +3,7 @@ import { BACKPRESSURE_THRESHOLD_BYTES, CONNECT_TIMEOUT_MS, MAX_MESSAGE_BYTES, MA
 import { BackpressureOptions, BackpressureStrategy, DebugOptions, FlowControlOptions, NetMessage, NetMessageMeta, PeerConnectionStatus, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
 import { createSerializer, Serializer } from "./serialization.js";
 import { ReliableSendQueue, SendLane } from "./ReliableSendQueue.js";
+import { isSafePlayerId } from "./netMessageGuards.js";
 import { byteLengthOf, decodeBinaryFrame, decodeFragment, decodeText, encodeBinaryFrame, exactBuffer, fragmentMessage, frameKind, isFrame, toArrayBuffer, FRAME_BINARY, FRAME_FRAGMENT } from "./frames.js";
 
 export interface SignalingAdapter {
@@ -54,8 +55,12 @@ export interface MediaNegotiationHooks {
    * and before the answer is created, so transceivers/tracks can be configured.
    */
   onRemoteOfferApplied?: (peerId: PlayerId, rtc: RTCPeerConnection) => void | Promise<void>;
-  /** Called whenever a renegotiation completes (signalingState back to "stable"), on both offerer and answerer sides. */
-  onNegotiationSettled?: (peerId: PlayerId) => void;
+  /**
+   * Called whenever a renegotiation completes (signalingState back to "stable"), on both offerer
+   * and answerer sides. `another` is true when a renegotiation requested meanwhile is about to
+   * start: what was asked for after this one began is not negotiated yet.
+   */
+  onNegotiationSettled?: (peerId: PlayerId, another?: boolean) => void;
   /** Remote media track received. */
   onTrack?: (peerId: PlayerId, ev: RTCTrackEvent) => void;
 }
@@ -201,9 +206,10 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       // Initiate or re-initiate towards peers present in roster but missing or inactive
       for (const pid of roster) {
         if (pid === this.localId) continue;
-        const existing = this.peers.get(pid);
-        const isActive = !!(existing && existing.rtc.connectionState === "connected");
-        if (isActive) continue;
+        // Ids that cannot be used as state keys are never connected to (see isSafePlayerId)
+        if (!isSafePlayerId(pid)) continue;
+        // Connected, or an attempt is already under way: that peer holds its slot, nothing to do
+        if (this.currentConnection(pid)) continue;
         // Capacity check: do not initiate beyond max remote peers allowed
         if (this.getInUseRemoteSlots() >= this.getMaxRemotePeers()) {
           if (this.maxPlayers) this.bus.emit("maxCapacityReached", this.maxPlayers);
@@ -216,9 +222,10 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       }
       this.bus.emit("roster", [...roster]);
     });
-    this.signaling.onRemoteDescription(async (desc, from) => {
+    const onDescription = async (desc: RTCSessionDescriptionInit, from: PlayerId): Promise<void> => {
       if (this.disposed) return;
       if (from === this.localId) return; // ignore own
+      if (!isSafePlayerId(from) || !desc || typeof desc !== "object") return;
       let info = this.peers.get(from);
       if (desc.type === "answer") {
         const pending = this.pendingInitiators.get(from);
@@ -280,7 +287,13 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         await info.rtc.setLocalDescription(answer);
         await this.signaling.announce(answer, from);
       }
-    });
+    };
+    // A description that cannot be applied (malformed SDP from a peer, signaling gone while
+    // answering) only concerns that attempt, which its timeout drops: it must not surface as
+    // an unhandled rejection, which stops a Node process.
+    this.signaling.onRemoteDescription((desc, from) => onDescription(desc, from).catch((error) => {
+      if (this.debug.enabled) console.debug(`[p2play] description from ${from} dropped:`, error);
+    }));
 
     this.signaling.onIceCandidate(async (candidate, from) => {
       if (this.disposed) return;
@@ -320,7 +333,11 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   private wirePeer(info: PeerInfo, isInitiator: boolean) {
     const { rtc } = info;
     rtc.onicecandidate = (ev) => {
-      if (ev.candidate) this.signaling.sendIceCandidate(ev.candidate.toJSON(), info.id);
+      if (!ev.candidate) return;
+      // Signaling may be down: a candidate that cannot be sent is lost, not an unhandled rejection
+      try {
+        Promise.resolve(this.signaling.sendIceCandidate(ev.candidate.toJSON(), info.id)).catch(() => {});
+      } catch {}
     };
     rtc.ontrack = (ev) => {
       if (this.disposed) return;
@@ -427,6 +444,36 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       }
       if (kind === "reliable") info.sendQueue?.pump();
     };
+    if (kind === "unreliable") {
+      // Messages held back while the channel was saturated leave once it has drained
+      dc.bufferedAmountLowThreshold = this.backpressure.thresholdBytes;
+      dc.onbufferedamountlow = () => this.flushOutbox(info, "unreliable");
+    }
+  }
+
+  /** Hand over what was held back for a channel, oldest first, for as long as the channel takes it. */
+  private flushOutbox(info: PeerInfo, kind: "unreliable" | "reliable"): void {
+    const outbox = kind === "unreliable" ? info.outboxUnreliable : info.outboxReliable;
+    if (!outbox?.length) return;
+    const dc = kind === "unreliable" ? info.dcUnreliable : info.dcReliable;
+    while (outbox.length) {
+      let handled: boolean;
+      try {
+        handled = this.trySend(dc, outbox[0], kind === "unreliable");
+      } catch {
+        handled = true; // refused for good by the channel: drop it rather than block the rest
+      }
+      if (!handled) return;
+      outbox.shift();
+    }
+  }
+
+  /** Send now when the channel takes it and nothing older is waiting; false when the message must be held back. */
+  private sendOrHold(peer: PeerInfo, payload: string | ArrayBuffer, kind: "unreliable" | "reliable"): boolean {
+    this.flushOutbox(peer, kind);
+    const waiting = kind === "unreliable" ? peer.outboxUnreliable : peer.outboxReliable;
+    if (waiting?.length) return false;
+    return this.trySend(kind === "unreliable" ? peer.dcUnreliable : peer.dcReliable, payload, kind === "unreliable");
   }
 
   /** The connection currently tracked for a peer, whatever its stage (connected, answered, awaiting answer, answering). */
@@ -615,10 +662,14 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   /** Negotiation back to "stable": notify the media layer and replay any queued renegotiation. */
   private settleNegotiation(info: PeerInfo): void {
     info.negotiating = false;
-    try { this.mediaHooks.onNegotiationSettled?.(info.id); } catch {}
-    if (info.needsRenegotiation && !this.disposed) {
+    const another = !!info.needsRenegotiation && !this.disposed;
+    try { this.mediaHooks.onNegotiationSettled?.(info.id, another); } catch {}
+    if (another) {
       info.needsRenegotiation = false;
-      this.renegotiate(info.id).catch(() => {});
+      this.renegotiate(info.id).catch(() => {
+        // The announced renegotiation will not happen: whoever waited for it gets the current outcome
+        try { this.mediaHooks.onNegotiationSettled?.(info.id, false); } catch {}
+      });
     }
   }
 
@@ -727,7 +778,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       }
       const m = msg as Record<string, unknown>;
       if (m.t === "ping" && typeof m.ts === "number") {
-        this.getPeer(from)?.dcUnreliable?.send(JSON.stringify({ t: "pong", ts: m.ts }));
+        // The channel may be closing by the time the ping is read
+        try { this.getPeer(from)?.dcUnreliable?.send(JSON.stringify({ t: "pong", ts: m.ts })); } catch {}
         return;
       }
       if (m.t === "pong" && typeof m.ts === "number") {
@@ -804,8 +856,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         queued++;
         continue;
       }
-      const dc = kind === "unreliable" ? peer.dcUnreliable : peer.dcReliable;
-      if (this.trySend(dc, payload, kind === "unreliable")) {
+      if (this.sendOrHold(peer, payload, kind)) {
         delivered++;
       } else {
         const outboxKey = kind === "unreliable" ? "outboxUnreliable" : "outboxReliable";
@@ -822,11 +873,10 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     const payload = this.serializer.encode(message);
     const kind = this.pickChannel(message, options);
     let delivered = 0, queued = 0;
-    const dc = peer ? (kind === "unreliable" ? peer.dcUnreliable : peer.dcReliable) : undefined;
     if (peer && kind === "reliable" && this.flowControl.reliable) {
       this.enqueueReliable(peer, payload, "normal").catch(() => {});
       queued = 1;
-    } else if (peer && this.trySend(dc, payload, kind === "unreliable")) {
+    } else if (peer && this.sendOrHold(peer, payload, kind)) {
       delivered = 1;
     } else if (peer) {
       const outboxKey = kind === "unreliable" ? "outboxUnreliable" : "outboxReliable";

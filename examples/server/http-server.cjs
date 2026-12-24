@@ -30,7 +30,8 @@ const server = http.createServer((req, res) => {
     // Prevent path traversal
     const root = baseDir;
     const resolved = path.resolve(pathname);
-    if (!resolved.startsWith(root)) {
+    // With the separator: "<root>-other/file" also starts with "<root>"
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
       res.writeHead(400);
       return res.end('Bad request');
     }

@@ -1,5 +1,17 @@
 import type { NetMessage } from "../types.js";
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * Player ids are used as keys of plain objects (`state.players`, `state.inventories`). An id
+ * that names an inherited property ("__proto__", "constructor", "toString"...) would read or
+ * overwrite `Object.prototype` instead of an entry: such ids are never accepted.
+ */
+export function isSafePlayerId(id: unknown): id is string {
+  return typeof id === "string" && !(id in Object.prototype);
+}
+
 /**
  * Runtime guard for NetMessage envelopes (anti-spoofing / invalid message rejection).
  * Verifies required base fields (t, from, ts) and per-type structure.
@@ -9,7 +21,7 @@ import type { NetMessage } from "../types.js";
 export function isValidNetMessage(msg: unknown): msg is NetMessage {
   if (msg === null || typeof msg !== "object") return false;
   const m = msg as Record<string, unknown>;
-  if (typeof m.t !== "string" || typeof m.from !== "string" || typeof m.ts !== "number") return false;
+  if (typeof m.t !== "string" || !isSafePlayerId(m.from) || typeof m.ts !== "number") return false;
   switch (m.t) {
     case "move": {
       const pos = m.position;
@@ -18,14 +30,16 @@ export function isValidNetMessage(msg: unknown): msg is NetMessage {
     case "inventory":
       return Array.isArray(m.items);
     case "transfer": {
-      if (typeof m.to !== "string" || m.item === null || typeof m.item !== "object") return false;
+      if (!isSafePlayerId(m.to) || m.item === null || typeof m.item !== "object") return false;
       const item = m.item as Record<string, unknown>;
       return typeof item.id === "string" && typeof item.quantity === "number" && typeof item.type === "string";
     }
     case "state_full":
-      return m.state !== null && typeof m.state === "object";
+      // The three collections are replaced or merged as a whole: a state without them is not one
+      return isRecord(m.state) && isRecord(m.state.players) && isRecord(m.state.inventories) && isRecord(m.state.objects);
     case "state_delta":
-      return m.delta !== null && typeof m.delta === "object";
+      return isRecord(m.delta) && Array.isArray(m.delta.changes)
+        && m.delta.changes.every((change) => isRecord(change) && typeof change.path === "string");
     case "payload":
       return true;
     default:

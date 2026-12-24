@@ -15,6 +15,7 @@ export class PingOverlay {
   private pingHistory: Map<PlayerId, number[]> = new Map();
   private ownCanvas: boolean;
   private unsub: () => void;
+  private unsubLeave: () => void;
 
   constructor(bus: EventBus, opts: PingOverlayOptions = {}) {
     this.enabled = opts.enabled ?? false;
@@ -32,10 +33,16 @@ export class PingOverlay {
       this.pingHistory.set(playerId, arr);
       if (this.enabled) this.draw();
     });
+    // A player who left must not stay on the chart for the rest of the session
+    this.unsubLeave = bus.on("peerLeave", (playerId) => {
+      if (!this.pingHistory.delete(playerId)) return;
+      if (this.enabled) this.draw();
+    });
   }
 
   dispose(): void {
     this.unsub();
+    this.unsubLeave();
     this.pingHistory.clear();
     if (this.ownCanvas && this.canvas.parentNode) this.canvas.remove();
   }

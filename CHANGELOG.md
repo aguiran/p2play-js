@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Fixes found by a full review of the code. No API removed or renamed; the test suite of 0.5.0 passes unmodified against this version.
+
+### Security
+- **Reference signaling server: room tokens were relayed to the other players.** The `register` envelope was forwarded as received, `roomToken` included, to every socket of the room: any player could read the token of the others (and, with `ENFORCE_SESSION_IDENTITY=1`, register under their identity). The server no longer passes `roomToken` on, in any envelope. Token signatures are now compared in constant time. **The deployed signaling server must be redeployed to get this.**
+- **Player ids naming inherited properties are refused.** Player ids are keys of `state.players` and `state.inventories`: a peer joining as `"__proto__"` and sending a move wrote `position`, `velocity` and `rotation` on `Object.prototype` of every other player's page. Such ids (`"__proto__"`, `"constructor"`, `"toString"`...) are never connected to, messages from or to them are rejected, and a full state does not import entries under them.
+- **Item transfers with a negative quantity.** `transferItem` with a negative quantity passed the stock check, credited the sender and debited the receiver. A transfer now needs a finite quantity above zero, and a sender stock that is a number.
+- Example static server (`serve:http`): the path check also let sibling folders whose name starts like the project folder through.
+
+### Fixed
+- **Malformed state messages no longer break the state.** A `state_full` without its collections, or a `state_delta` whose changes are not a list of `{ path }`, is rejected instead of being applied half-way; a missing tick no longer turns `state.tick` into `NaN`; entries of a full state that are not objects (players) or lists (inventories) are skipped. A change that removes or replaces `players`, `inventories`, `objects` or `tick` as a whole (received, or through `setStateAndBroadcast`) resets it to an empty one instead of making every later message throw.
+- **Signaling failures no longer surface as unhandled rejections** (which stop a Node process): an offer or answer that cannot be applied (malformed SDP), an answer that cannot be sent, or an ICE candidate emitted while signaling is down only affect that connection attempt. A ping read while its channel is closing no longer throws.
+- **`voice.start()` rejected although the link came up.** A `start()` requested while another renegotiation was in flight for the same peer (a `stop()` just before, or the remote's offer winning a glare) was judged on that negotiation, which did not carry it: the promise was rejected with "rejected by the remote peer" and the state went through `failed`, then the queued negotiation established the link anyway. It now waits for its own negotiation. `MediaNegotiationHooks.onNegotiationSettled` receives a second argument, `another`, true when a queued renegotiation is about to start.
+- **Unreliable messages held back by backpressure were never sent.** A message queued because the unreliable channel was saturated was only flushed when a channel opened, that is never: the last move of a burst was lost (a player who stopped right then stayed at its previous position for the others) and other unreliable payloads piled up. They now leave when the channel drains, before any newer message.
+- **`maxCapacityReached` emitted for a peer that already holds its slot**, when a roster was received again while the connection to it was still being established.
+- **"push" collisions of two players on the very same point** (same spawn position): both clients pushed their own player the same way, so they stayed stacked and drifted together. The two now part in opposite directions.
+- `tick()` no longer throws when `state.players` holds an entry without a position.
+- The ping overlay no longer keeps the players who left.
+- Reference signaling server: a refused registration (missing or invalid token) no longer leaves an empty room behind; a player id that is not a string is not listed.
+
 ## [0.5.0] - 2026-12-05
 
 The new feature is opt-in: games that never send a rotation behave exactly as before. The test suite of 0.4.0 passes unmodified against this version, and the public type declarations only gain members.

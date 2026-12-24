@@ -194,7 +194,7 @@ export class MovementSystem {
   private receiveRemotePosition(playerId: PlayerId, now: number, fromSync = false, rotation?: Rotation): void {
     if (playerId === this.localId()) return;
     const player = this.state().players[playerId];
-    if (!player) return;
+    if (!player?.position) return;
     const received = { ...player.position };
     const shown = this.displayed.get(playerId);
     let jumped = false;
@@ -239,7 +239,7 @@ export class MovementSystem {
     for (const [playerId, target] of this.targets) {
       const player = players[playerId];
       const shown = this.displayed.get(playerId);
-      if (!player || !shown) continue;
+      if (!player?.position || !shown) continue;
       const aheadSec = Math.max(0, Math.min(now - target.receivedAt, this.cfg.extrapolationMs)) / 1000;
       const velocity = player.velocity;
       const aimX = target.position.x + (velocity ? this.clampSpeed(velocity.x) * aheadSec : 0);
@@ -278,6 +278,8 @@ export class MovementSystem {
     }
     const gs = this.state();
     for (const player of Object.values(gs.players)) {
+      // An entry the application keeps without a position is not something that moves
+      if (!player?.position) continue;
       const lastMoveTs = this.lastMoveTsByPlayer.get(player.id);
       const lastFrameTs = this.lastFrameTsByPlayer.get(player.id) ?? now;
 
@@ -319,9 +321,10 @@ export class MovementSystem {
     const gs = this.state();
     const lid = this.localId();
     const local = lid ? gs.players[lid] : undefined;
-    if (!local) return;
+    if (!local?.position) return;
     const filter = this.collision.filter;
-    const others = Object.values(gs.players).filter((p) => p.id !== lid && (!filter || filter(local, p)));
+    // Entries without a position (kept by the application for something else) are nobody to collide with
+    const others = Object.values(gs.players).filter((p) => p?.position && p.id !== lid && (!filter || filter(local, p)));
     const wanted: Position = { ...local.position };
     const previous: Position = this.lastLocalPosition ?? wanted;
     if (mode === "slide") this.slide(local, previous, others);
@@ -352,7 +355,9 @@ export class MovementSystem {
         const overlap = minDist - Math.max(eps, dist);
         let nx: number, ny: number, nz: number;
         if (dist < eps) {
-          nx = 1; ny = 0; nz = 0;
+          // Exactly on top of each other (same spawn point): each client moves its own player,
+          // so both must not pick the same way out or they would stay stacked and drift together.
+          nx = local.id < other.id ? 1 : -1; ny = 0; nz = 0;
         } else {
           nx = dx / dist; ny = dy / dist; nz = dz / dist;
         }

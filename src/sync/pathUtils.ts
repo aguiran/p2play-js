@@ -1,3 +1,5 @@
+import type { GlobalGameState } from "../types.js";
+
 /**
  * Internal path utilities for dot-separated paths (e.g. "a.b.c").
  * Used by StateManager and ConflictResolver. Not exported from the public API.
@@ -57,4 +59,18 @@ export function deleteAtPath(obj: Record<string, unknown>, path: string): void {
 export function applyAtPath(obj: Record<string, unknown>, path: string, value: unknown): void {
   if (value === undefined) deleteAtPath(obj, path);
   else setAtPath(obj, path, value);
+}
+
+const isCollection = (value: unknown): boolean => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * Paths are free-form: a change (local or received) may replace or remove one of the root
+ * collections. Everything else relies on them being there, so a broken one is reset instead
+ * of making every later message and every `tick()` throw.
+ */
+export function repairStateShape(state: GlobalGameState): void {
+  if (!isCollection(state.players)) state.players = {};
+  if (!isCollection(state.inventories)) state.inventories = {};
+  if (!isCollection(state.objects)) state.objects = {};
+  if (!Number.isFinite(state.tick)) state.tick = 0;
 }

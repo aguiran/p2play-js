@@ -173,6 +173,8 @@ export class WebSocketSignaling implements SignalingAdapter {
       }
       this.register().then(() => {
         if (!this.closedIntentionally) this.onReconnectCb?.();
+      }).catch(() => {
+        // The socket closed again before the registration left: its "close" schedules the next attempt
       });
       this.resolveOpen();
     });
@@ -195,7 +197,7 @@ export class WebSocketSignaling implements SignalingAdapter {
         }
         if (msg.roomId !== this.roomId) return;
         if (msg.sys === "roster") {
-          const roster = Array.isArray(msg.roster) ? (msg.roster as PlayerId[]) : [];
+          const roster = Array.isArray(msg.roster) ? (msg.roster as unknown[]).filter((id): id is PlayerId => typeof id === "string") : [];
           this.rosterHandlers.forEach((h) => h(roster));
           return;
         }

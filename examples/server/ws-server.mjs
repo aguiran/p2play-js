@@ -1,5 +1,5 @@
 import { WebSocketServer } from 'ws';
-import { createHmac } from 'crypto';
+import { createHmac, timingSafeEqual } from 'crypto';
 
 /**
  * Reference WebSocket signaling server (rooms, roster, targeted relay).
@@ -185,8 +185,10 @@ function verifyRoomToken(token, secret) {
     const [headerB64, payloadB64, sigB64] = parts;
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString());
     const toSign = `${headerB64}.${payloadB64}`;
-    const expectedSig = createHmac('sha256', secret).update(toSign).digest('base64url');
-    if (expectedSig !== sigB64) return null;
+    const expectedSig = Buffer.from(createHmac('sha256', secret).update(toSign).digest('base64url'));
+    const givenSig = Buffer.from(sigB64);
+    // Constant-time comparison: how long a wrong signature takes to be refused must say nothing about it
+    if (givenSig.length !== expectedSig.length || !timingSafeEqual(givenSig, expectedSig)) return null;
     if (payload.exp != null && Date.now() >= payload.exp * 1000) return null;
     return payload;
   } catch {
@@ -224,9 +226,11 @@ wss.on('connection', (ws, req) => {
     const info = wsInfo.get(ws);
     // Registration on hold (duplicate id check in progress): nothing to relay yet
     if (info.pending.has(roomId)) return;
-    let room = getRoom(roomId);
-    if (!room.sockets.has(ws)) {
-      let playerId = announce && from ? from : undefined;
+    // The room is only created once the socket is admitted: a refused register leaves nothing behind
+    let room = rooms.get(roomId);
+    if (!room || !room.sockets.has(ws)) {
+      const claimedId = typeof from === 'string' && from ? from : undefined;
+      let playerId = announce ? claimedId : undefined;
       let listed = !!playerId;
       if (requireRoomToken) {
         const token = msg.roomToken;
@@ -243,10 +247,10 @@ wss.on('connection', (ws, req) => {
           sendErrorAndClose(ws, 'auth_required', roomId);
           return;
         }
-        playerId = (enforceSessionIdentity && typeof payload.sub === 'string' && payload.sub) ? payload.sub : from;
+        playerId = (enforceSessionIdentity && typeof payload.sub === 'string' && payload.sub) ? payload.sub : claimedId;
         listed = !!(announce && playerId);
       }
-      const holders = listed ? socketsOfPlayer(room, playerId, ws) : [];
+      const holders = listed && room ? socketsOfPlayer(room, playerId, ws) : [];
       if (holders.length > 0) {
         // The id is already carried by another socket: find out whether that one is alive
         // before letting this one in (see "Duplicate player ids" at the top of this file).
@@ -291,7 +295,9 @@ function relay(ws, room, msg) {
   let delivered = 0;
   const senderPlayerId = enforceSessionIdentity ? wsInfo.get(ws)?.playerId : undefined;
   const relayMsg = (targetMsg) => {
-    const out = senderPlayerId != null ? { ...targetMsg, from: senderPlayerId } : targetMsg;
+    // The room token is the sender's credential, meant for this server only: never pass it on
+    const { roomToken: _roomToken, ...out } = targetMsg;
+    if (senderPlayerId != null) out.from = senderPlayerId;
     return JSON.stringify(out);
   };
   if (to) {

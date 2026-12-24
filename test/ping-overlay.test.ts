@@ -182,4 +182,18 @@ describe('PingOverlay', () => {
     expect(ctx.beginPath).toHaveBeenCalledTimes(3);
     overlay.dispose();
   });
+
+  it('forgets a player who left', () => {
+    const bus = new EventBus();
+    const { canvas, ctx } = createFakeCanvas();
+    const overlay = new PingOverlay(bus, { canvas, enabled: true });
+    bus.emit('ping', 'P1', 50);
+    bus.emit('ping', 'P2', 70);
+    ctx.fillText.mockClear();
+    bus.emit('peerLeave', 'P1');
+    const labels = ctx.fillText.mock.calls.map((call) => String(call[0]));
+    expect(labels.some((label) => label.startsWith('P2'))).toBe(true);
+    expect(labels.some((label) => label.startsWith('P1'))).toBe(false);
+    overlay.dispose();
+  });
 });
