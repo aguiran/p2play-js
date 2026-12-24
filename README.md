@@ -7,7 +7,7 @@ Modular TypeScript library to build browser-based P2P (WebRTC) multiplayer games
 [![npm version](https://img.shields.io/npm/v/@p2play-js/p2p-game.svg)](https://www.npmjs.com/package/@p2play-js/p2p-game)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![codecov](https://codecov.io/gh/aguiran/p2play-js/graph/badge.svg)](https://codecov.io/gh/aguiran/p2play-js)
-[![Bundle size](https://deno.bundlejs.com/badge?q=@p2play-js/p2p-game@0.3.1)](https://bundlejs.com/?q=p2play-js)
+[![Bundle size](https://deno.bundlejs.com/badge?q=@p2play-js/p2p-game)](https://bundlejs.com/?q=@p2play-js/p2p-game)
 
 ### Visual Example / Demo
 
@@ -42,7 +42,7 @@ const multiplayer = new P2PGameLibrary({
   // serialization: 'binary-min',
   // cleanupOnPeerLeave: true,
   // backpressure: { strategy: 'coalesce-moves', thresholdBytes: 262144 },
-  // timing: { pendingOfferTimeoutMs: 30000, connectTimeoutMs: 30000, offerRetryDelayMs: 1000, pingIntervalMs: 2000 }, // override P2P timing (use positive values)
+  // timing: { pendingOfferTimeoutMs: 30000, connectTimeoutMs: 30000, offerRetryDelayMs: 1000, pingIntervalMs: 2000, stateHandoverTimeoutMs: 2000 }, // override P2P timing (use positive values)
   // debug: {
   //   enabled: true,
   //   onSend(info) {
@@ -111,7 +111,7 @@ multiplayer.sendPayload("playerA", "playerB", { waypoint: { x: 500, y: 200 } }, 
 
 // If you want to persist some payload (e.g., HP) into shared state, mutate and broadcast a delta:
 multiplayer.setStateAndBroadcast("playerA", [
-  { path: "objects.playerStatus.playerA", value: { id: "playerStatus.playerA", kind: "playerStatus", data: { hp: 37 } } }
+  { path: "objects.status_playerA", value: { id: "status_playerA", kind: "playerStatus", data: { hp: 37 } } }
 ]);
 ```
 
@@ -135,8 +135,8 @@ Each peer connection uses **two separate DataChannels** for optimal performance 
 
 | Channel | Label | Config | Message types |
 |---------|-------|--------|---------------|
-| Unreliable | `game-unreliable` | `ordered: false, maxRetransmits: 0` | `move`, `ping`, `pong` |
-| Reliable | `game-reliable` | `ordered: true` (SCTP default = reliable) | `inventory`, `transfer`, `state_full`, `state_delta`, `payload` |
+| Unreliable | `game-unreliable` | `ordered: false, maxRetransmits: 0` | `move`, `ping`, `pong`, and what is sent with `{ unreliable: true }` |
+| Reliable | `game-reliable` | `ordered: true` (SCTP default = reliable) | `inventory`, `transfer`, `state_full`, `state_delta`, `payload`, binary messages, file transfers |
 
 Routing is automatic based on message type. You can override it for normally-reliable messages by passing `{ unreliable: true }`:
 
@@ -153,7 +153,7 @@ multiplayer.transferItem("playerA", "playerB", item, { unreliable: true });
 multiplayer.sendPayload("playerA", "playerB", data, "channel", { unreliable: true });
 ```
 
-`broadcastMove` always uses unreliable (by design). `broadcastFullState` and `broadcastDelta` always use reliable (critical data).
+`broadcastMove` and `announcePresence` always use unreliable (by design). `broadcastFullState` and `broadcastDelta` always use reliable (critical data).
 
 ### Binary messages
 
@@ -168,7 +168,7 @@ await multiplayer.sendBinary("playerB", bytes, "texture");        // reliable, a
 await multiplayer.broadcastBinary(positionBytes, "pos", { unreliable: true }); // one message, may be lost
 ```
 
-Reliable binary messages go through the flow-controlled queue described below; `{ unreliable: true }` sends immediately on the unreliable channel and requires the data to fit in a single message. `broadcastBinary` resolves once every peer's copy has been handed over or given up (a peer that left); it only rejects when the data cannot be sent at all. Peers running a version older than this feature (before `v0.4.0`) ignore binary messages.
+Reliable binary messages go through the flow-controlled queue described below; `{ unreliable: true }` sends immediately on the unreliable channel (the message is dropped when that channel is not open or is saturated) and requires the data to fit in a single message. `broadcastBinary` resolves once every peer's copy has been handed over or given up (a peer that left); it only rejects when the data cannot be sent at all. Peers running a version older than this feature (before `v0.4.0`) ignore binary messages.
 
 ### Flow control on the reliable channel
 
@@ -178,7 +178,7 @@ Reliable binary messages go through the flow-controlled queue described below; `
 - messages larger than the maximum message size are split and reassembled by the receiver;
 - game messages always go before bulk data (file transfers), which only uses the channel under a low water mark. Game messages and bulk data still share one ordered channel: a game message waits behind the bulk data already handed to the channel (at most the low water mark), never behind the rest of the transfer.
 
-The queue is used by `sendReliable`, `broadcastReliable`, `sendBinary`, `broadcastBinary` and transfers. Those methods return a promise that resolves once the message has been handed to the DataChannel, and rejects if the peer leaves first:
+The queue is used by `sendReliable`, `broadcastReliable`, `sendBinary`, `broadcastBinary` and transfers. `sendReliable` and `sendBinary` return a promise that resolves once the message has been handed to the DataChannel, and rejects if the peer is unknown or leaves first; the promise of the two broadcasts resolves once every copy has been handed over or given up:
 
 ```ts
 await multiplayer.sendReliable("playerB", bigLevelDescription, "level"); // received as sharedPayload
@@ -199,6 +199,14 @@ const multiplayer = new P2PGameLibrary({
   },
 });
 ```
+
+### Backpressure on the unreliable channel
+
+When the unreliable channel holds more than `backpressure.thresholdBytes` (default 262144) of unsent data, `backpressure.strategy` decides what happens to moves:
+
+- `"coalesce-moves"` (default): they wait, and only the latest one is kept;
+- `"drop-moves"`: they are dropped until the channel drains;
+- `"off"`: they are handed to the channel anyway.
 
 ### File and blob transfers
 
@@ -337,7 +345,8 @@ Behavior notes:
 - **Microphone consent**: the library calls `getUserMedia({ audio: true })` on the first `talk` — and on the remote side when an incoming link requests its audio. The browser permission prompt is the consent gate. On denial, the negotiation still completes without audio and an `error` event is emitted; DataChannels are never affected.
 - **Mic lifecycle**: a single `MediaStreamTrack` is shared across all peer connections. The library stops the mic track (browser indicator turns off) once no link sends audio anymore. App-provided `localStream`s are never stopped by the library.
 - **Stop symmetry**: `voice.stop(peerId)` deactivates the audio transceiver and renegotiates; the remote receives `remoteStreamRemoved` + `state: "disconnected"` automatically.
-- **Cleanup**: `peerLeave` and `stop()`/`dispose` tear down voice state without leaks.
+- **Cleanup**: voice state is torn down when a peer leaves (`peerLeave`) and by `multiplayer.stop()`.
+- **Introspection**: `voice.getActiveLinks()` lists the current links (`{ peerId, mode, state }`), `voice.isMuted()` tells whether outgoing audio is cut.
 - **No DataChannel regression**: renegotiation never touches the DataChannels; game traffic keeps flowing during and after voice setup.
 - **TURN**: voice reuses the `iceServers` from `P2PGameLibrary` options — no separate ICE configuration. For strict networks, a TURN server is recommended (audio bandwidth is higher than game data).
 - **Autoplay policy**: browsers require a user gesture before playing audio; attach the remote stream to an `<audio autoplay>` element from a click handler (see `examples/voice/`).
@@ -347,11 +356,11 @@ Behavior notes:
 - Minimal WS server for signaling (rooms + roster + targeted routing via `to`).
 - Process:
   1. `register()` → the server adds the player to the room and broadcasts the `roster` (list of `playerId`).
-  2. Deterministic full‑mesh: each client initiates offers to `playerId` strictly greater than its own (avoids collisions).
+  2. Deterministic full‑mesh: each client initiates offers to the `playerId`s that come after its own, in the same order as host election (avoids collisions).
   3. SDP/ICE are sent with `to=peerId` for targeted routing.
-  4. DataChannels open P2P; application messages are no longer relayed.
+  4. DataChannels open P2P; application messages never go through the server.
 
-- STUN/TURN: Google public STUN by default. For strict networks, provide a TURN server in `createRTCPeerConnection` (adapt as needed).
+- STUN/TURN: Google public STUN by default. For strict networks, provide a TURN server with the `iceServers` option (see below).
 
 #### STUN vs TURN
 
@@ -413,29 +422,29 @@ Limits to know:
 
 ### Movement: interpolation, extrapolation and collisions (2D/3D)
 
-- `MovementSystem` applies light interpolation and capped extrapolation from `velocity`.
+- On each `tick()`, `MovementSystem` prolongs the last position of every player along its `velocity`, for a limited time. With `remoteMotion: "smooth"`, remote players glide towards the received position instead (see "Movement options" above).
 - 2D/3D support: positions/velocities accept an optional `z`. Use `worldBounds.depth` to constrain Z.
 - Optional orientation: `rotation` (Euler angles in radians), applied at once or smoothed by the shortest way with `remoteMotion: "smooth"`; see "Player orientation (rotation)" above.
-- Simplified collision resolution: circles (2D) or spheres (3D). Resolution is local-only: only the local player is nudged away from overlaps, remote positions are not mutated locally.
+- Simplified collision resolution (default `"push"` mode): circles (2D) or spheres (3D). Resolution is local-only: only the local player is nudged away from overlaps, remote positions are not mutated locally.
 
 #### Movement configuration
 
 Configure interpolation/extrapolation and collisions via the `movement` option passed to `P2PGameLibrary`.
 
-- maxSpeed: maximum speed bound in units/second when integrating velocity.
-- smoothing: smoothing factor [0..1]. Higher reduces jitter but adds visual inertia.
-- extrapolationMs: max extrapolation window (ms). Limits how long we project a position when updates are late.
+- maxSpeed: maximum speed per axis, in units/second, when integrating velocity (default 400).
+- smoothing: share of the velocity applied while extrapolating, [0..1] (default 0.2). `1` follows the velocity fully; lower values move the player less between two updates, so a wrong guess shows less but the player lags more. Not used with `remoteMotion: "smooth"`, which has `smoothingTimeMs`.
+- extrapolationMs: max extrapolation window (ms, default 120). Limits how long we project a position when updates are late.
 - worldBounds: `{ width, height, depth? }` to avoid leaving the map (Z optional).
 - ignoreWorldBounds: if `true`, disables all clamping against `worldBounds` (infinite/open world). Collisions remain player-vs-player only; no boundary collisions are applied.
-- playerRadius: radius used for circle/sphere collision detection/resolution.
+- playerRadius: radius used for circle/sphere collision detection/resolution (default 16).
 
-Integration principle (per axis): `position += clamp(velocity, ±maxSpeed) * dt * smoothing`, with `dt` capped by `extrapolationMs`. Timestamps are fed on every `playerMove` to keep extrapolation consistent.
+Integration principle (per axis, default `remoteMotion: "extrapolate"`): `position += clamp(velocity, ±maxSpeed) * dt * smoothing`. A player stops being prolonged `extrapolationMs` after its last `playerMove`.
 
 Defaults and behaviors:
 
 - If you provide `movement.worldBounds`, it will be used for XY clamping and optionally Z if `depth > 0`.
 - If you omit `movement.worldBounds`, defaults are applied: `{ width: 2000, height: 2000 }` and Z is unbounded unless `depth` is provided.
-- If you set `movement.ignoreWorldBounds: true`, no coordinate clamping is applied on X/Y/Z even if `worldBounds` is present.
+- If you set `movement.ignoreWorldBounds: true`, no coordinate clamping is applied on X/Y/Z even if `worldBounds` is present (a `worldBox`, when set, still applies).
 
 Example:
 
@@ -457,11 +466,12 @@ const multiplayer = new P2PGameLibrary({
 ### Consistency model
 
 - Sender-owned behavior: each sender owns updates for its own movement and inventory messages.
-- Transfers are validated against the sender inventory (item existence and quantity checks).
+- State deltas are not restricted that way: any player of the room can change any path with `setStateAndBroadcast()` / `broadcastDelta()`, and receivers apply it. If only the host may change something, have the other players ask it with a payload.
+- Transfers are validated against the sender inventory (the item exists, the quantity is positive and available).
 - Ordering & deduplication: each application message carries `seq` (per-sender monotonic counter). On the unreliable channel, receivers ignore any `seq` lower or equal to the last applied value for that sender. Messages received on the reliable channel are never filtered: that channel is ordered and exactly-once by itself, and the two channels are not ordered relative to each other (a reliable message that was retransmitted can arrive after a later unreliable one).
 - Last-Writer-Wins (LWW): the latest `seq` per sender wins.
 - Deleting: a state change whose value is `undefined` removes the key, on the sender and on the peers (`setStateAndBroadcast(id, [{ path: "objects.door", value: undefined }])`).
-- No echo relay: peers never re-broadcast application messages.
+- No echo: a peer never re-broadcasts the application messages it receives. With the `relay` option, a common peer passes on the messages of two players who cannot connect directly, once and without applying them.
 
 ### Serialization / compression
 
@@ -593,7 +603,6 @@ A standalone WebSocket testing tool to verify connectivity with your signaling s
 - **Connectivity testing**: Validates that your WebSocket signaling server is accessible and working correctly
 - **Network debugging**: Diagnoses connection issues (firewall, proxy, TLS certificates)
 - **Protocol understanding**: Visualizes signaling message exchanges (roster, routing)
-- **STUN/TURN configuration**: Tests different servers before P2P integration
 
 **Features**:
 - WebSocket connection with detailed error handling and timeout
@@ -613,7 +622,8 @@ A standalone WebSocket testing tool to verify connectivity with your signaling s
 **Public test server**:
 - URL: `wss://wss.getlost.ovh`
 - Status: Free signaling server for testing purposes only
-- **Limitations**: No authentication, no persistence, best-effort service
+- **Identity**: the sender id of relayed messages is set by the server to the one announced when joining (`ENFORCE_SESSION_IDENTITY=1`), and a second live connection under an id already in the room is refused (`REJECT_DUPLICATE_IDS=1`)
+- **Limitations**: No authentication (anyone can join a room whose name they know, under any free id), no persistence, best-effort service
 - **Security**: Do not send sensitive data, TLS transport encryption only
 
 #### Complete Demo: `examples/complete/index.html`
@@ -621,16 +631,16 @@ A standalone WebSocket testing tool to verify connectivity with your signaling s
 Comprehensive P2P multiplayer game demonstrating the library's core capabilities:
 
 **Architecture showcase:**
-- **State management**: Comparison of sync strategies (delta vs full)
+- **State management**: Full state on demand ("Sync full state" button), deltas received from the host shown in the log
 - **Consistency model**: Timestamp ordering with per-sender sequence deduplication
 - **Network topology**: Full-mesh P2P with deterministic host election
-- **Movement system**: Interpolation, extrapolation, and collision detection in action
+- **Movement system**: Extrapolation and collisions between players in action
 
 **Advanced features:**
 - **Resilience**: Automatic host migration when players disconnect
-- **Performance**: State delta updates and basic backpressure handling
+- **Performance**: Basic backpressure handling (`drop-moves`)
 - **Debugging**: Real-time event logging and network diagnostics
-- **Scalability**: Multi-player synchronization; configurable player limits
+- **Capacity**: Up to 8 players (`maxPlayers`), with a message when the room is full
 
 See the "Local dev servers" section below for setup and usage instructions. In the demo UI, configure your room/player/signaling and click Start.
 
@@ -643,7 +653,7 @@ Interactive demo for the selective peer voice API (`talk` / `listen`):
 - Remote audio playback via auto-attached `<audio>` elements
 - Event log (`remoteStream`, `state`, `error`, ...)
 
-**Try the SA2 "listen" scenario** with 3 tabs (P1, P2, P3): P1 clicks *Talk* towards P2 (P2 auto-answers, bidirectional). P3 clicks *Listen* towards P1 and P2: P3 hears both without being heard — P1 and P2 never click anything.
+**Try the "listen" scenario** with 3 tabs (P1, P2, P3): P1 clicks *Talk* towards P2 (P2 auto-answers, bidirectional). P3 clicks *Listen* towards P1 and P2: P3 hears both without being heard — P1 and P2 never click anything.
 
 Serve it like the complete demo (see "Local dev servers"), then open `http://localhost:8080/examples/voice/`. A hosted version is also available: **[Voice demo](https://www.getlost.ovh/example/voice.html?utm_source=github)**.
 
@@ -654,9 +664,9 @@ Since `v0.2.1`, mutation events fire on the sender and on receiving peers (the s
 | Event            | Signature                                          | Description              |
 |------------------|----------------------------------------------------|--------------------------|
 | playerMove       | (playerId, position, rotation?)                    | Movement applied (sender + receivers); `rotation` only when the move carried a valid one |
-| inventoryUpdate  | (playerId, items)                                  | Inventory updated (sender + receivers) |
+| inventoryUpdate  | (playerId, items)                                  | Inventory updated with `updateInventory` (sender + receivers); a transfer only fires `objectTransfer` |
 | objectTransfer   | (from, to, item)                                   | Object transferred (sender + receivers) |
-| sharedPayload    | (from, payload, channel?)                          | Generic payload (sender for `broadcastPayload`; receiver for `sendPayload`; local emit for self-targeted `sendPayload`) |
+| sharedPayload    | (from, payload, channel?)                          | Generic payload: receivers, plus the sender for `broadcastPayload` / `broadcastReliable`. `sendPayload` / `sendReliable` only fire on the target (locally when it is yourself) |
 | binaryPayload    | (from, data, channel?)                             | Raw bytes (`ArrayBuffer`) sent with `sendBinary` / `broadcastBinary` |
 | stateSync        | (state)                                            | Full snapshot applied (sender + receivers) |
 | stateDelta       | (delta)                                            | State delta applied (sender + receivers) |
@@ -724,7 +734,7 @@ multiplayer.on("roster", (roster) => {
 
 ### Lifecycle & presence
 
-- Presence: `announcePresence(playerId)` broadcasts the joiner's initial position to other peers so they render the player immediately. Since `v0.2.1`, the host also registers every new peer in its own `state.players` (with position `{x:0,y:0}`) and emits a local `stateDelta` as soon as the `peerJoin` fires, so the host's UI is never stuck waiting for the joiner's first move. The host does not re-broadcast this entry: each peer remains the sender‑owned authority for its own `players.<id>` path, and the joiner's `announcePresence` (or any subsequent move) updates other peers directly.
+- Presence: `announcePresence(playerId, position?)` (default position `{x:0,y:0}`) broadcasts the joiner's initial position to other peers so they render the player immediately. Since `v0.2.1`, the host also registers every new peer in its own `state.players` (with position `{x:0,y:0}`) and emits a local `stateDelta` as soon as the `peerJoin` fires, so the host's UI is never stuck waiting for the joiner's first move. The host does not re-broadcast this entry: each peer remains the sender‑owned authority for its own `players.<id>` path, and the joiner's `announcePresence` (or any subsequent move) updates other peers directly.
 - `peerJoin`/`peerLeave`: the UI can show/hide entities. Host‑side cleanup can be automated by enabling `cleanupOnPeerLeave: true` in `P2PGameLibrary` options: the host removes the leaving player's entries and broadcasts a delta accordingly (when the host itself leaves, the newly elected host does it).
 - Headless use (Node, workers): `P2PGameLibrary` can be built without a DOM. The ping overlay needs a canvas (`pingOverlay.canvas`, or one it creates in the page); without either it is simply not created and `setPingOverlayEnabled()` does nothing. You still have to provide the WebRTC and WebSocket globals your runtime lacks.
 - Capacity limit: set `maxPlayers` to cap the room size. When capacity is reached, the library will not initiate new connections and will ignore incoming offers; it emits `maxCapacityReached(maxPlayers)` so you can inform the user/UI.
@@ -737,8 +747,9 @@ multiplayer.on("roster", (roster) => {
 
 ### Shared payloads
 
-- `broadcastPayload(playerId, payload, channel?)` sends an arbitrary object to all peers. The sender also receives a local `sharedPayload` event.
-- `sendPayload(playerId, to, payload, channel?)` sends an arbitrary object to a single peer. Self-targeted (`to === playerId`) short-circuits to a local `sharedPayload` emit (no DataChannel to self).
+- `broadcastPayload(playerId, payload, channel?, options?)` sends an arbitrary object to all peers. The sender also receives a local `sharedPayload` event.
+- `sendPayload(playerId, to, payload, channel?, options?)` sends an arbitrary object to a single peer. Self-targeted (`to === playerId`) short-circuits to a local `sharedPayload` emit (no DataChannel to self).
+- `options`: `{ unreliable: true }` to use the unreliable channel.
 - `sharedPayload` signature: `(from, payload, channel?)`.
 - No schema constraints; your app should type/validate the payload.
 - Do not send secrets; payload is visible to the recipients.
@@ -746,21 +757,24 @@ multiplayer.on("roster", (roster) => {
 #### Making a payload persistent (e.g., HP)
 
 - Payloads are ephemeral by default (not included in `state_full`/`state_delta`).
-- If you want persistence (e.g., hit points), store it in your own state schema (e.g., `objects`) and broadcast a delta:
+- If you want persistence (e.g., hit points), store it in your own state schema (e.g., `objects`) and broadcast a delta. Every player receives the payload: let only one of them, the host, write it into the state:
 
 ```ts
 multiplayer.on("sharedPayload", (from, payload, channel) => {
-  if (channel === "status" && payload && typeof payload === "object" && "hp" in (payload as any)) {
-    // Write into global state
-    multiplayer.setStateAndBroadcast(multiplayer.getHostId()!, [
-      { path: `objects.playerStatus.${from}`, value: { id: `playerStatus.${from}`, kind: "playerStatus", data: { hp: (payload as any).hp } } }
-    ]);
-  }
+  if (channel !== "status" || multiplayer.getHostId() !== selfId) return;
+  const hp = (payload as { hp?: unknown } | null)?.hp;
+  if (typeof hp !== "number") return;
+  // Write into global state
+  const id = `status_${from}`;
+  multiplayer.setStateAndBroadcast(selfId, [
+    { path: `objects.${id}`, value: { id, kind: "playerStatus", data: { hp } } }
+  ]);
 });
 ```
 
 Notes:
-- The schema under `objects.*` is application-defined.
+- The content of `data` is application-defined; each entry of `objects` is `{ id, kind, data }`.
+- Paths are split on dots: do not use a key (or a player id) that contains one.
 
 ### Useful scripts
 
@@ -774,7 +788,8 @@ npm install
 
 - `npm run serve:ws` starts the signaling WS server (port 8787).
 - `npm run serve:http` serves `/examples` and `/dist` (port 8080).
-- `npm run prepublishOnly` cleans and rebuilds before publishing.
+- `npm run build` compiles the library into `dist/`; `npm test` runs the tests.
+- `npm run prepublishOnly` cleans, rebuilds and runs the tests; npm runs it by itself on `npm publish`.
 
 
 ### Local dev servers: http-server and ws-server
@@ -809,7 +824,7 @@ Notes
 
 Notes
 - Signaling: targeted (field `to`) via WS; `roster` is broadcast on each join/leave.
-- Full‑mesh: each peer establishes a DataChannel with all others (initiation: smaller id → larger id).
+- Full‑mesh: each peer connects to all others (initiation: smaller id → larger id).
 - Host: deterministically elected; sends `state_full` on join and on migration, once it holds the room's state.
 - Consistency: LWW by `seq` (per sender) on the unreliable channel; the reliable channel is ordered by itself.
 - Sync: frequent deltas, occasional full (hybrid = combined usage).

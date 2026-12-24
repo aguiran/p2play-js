@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1] - 2026-12-24
+
+Documentation only: the code is the same as in 0.6.0. The README was compared with the code line by line.
+
+### Fixed
+- **Persisting a payload (HP example):** every player wrote the state at once, in the name of the host, under a key that did not match the object's `id`. Only the host writes now. A path cannot go through a key that contains a dot.
+- **`smoothing`** was described the wrong way round: it is the share of the velocity applied while extrapolating. The defaults of the movement options are given.
+- **TURN:** the README pointed to an internal function instead of the `iceServers` option.
+- **Promises of the queued sends:** only `sendReliable` and `sendBinary` reject when the peer leaves; the two broadcasts resolve.
+- **Demos:** features they do not have are no longer announced.
+
+### Added
+- The `backpressure` strategies, `voice.getActiveLinks()`, `voice.isMuted()`, the `options` argument of the payload methods and the protections of the public test server are documented.
+- The consistency model states that deltas have no owner: any player of the room can change any path of the shared state.
+
 ## [0.6.0] - 2026-12-24
 
 Two new features, and the fixes found by a full review of the code. The relay is opt-in and the connection state is a new event: defaults and existing behaviour are unchanged, except for the fixes below. No API removed or renamed; the test suite of 0.5.0 passes unmodified against this version, and the public type declarations only gain members.
