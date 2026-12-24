@@ -131,6 +131,25 @@ export class ReliableSendQueue {
     }
   }
 
+  /**
+   * Take out the messages none of whose parts has left yet, in the order they were queued
+   * (normal lane first). Their promises are the caller's to settle: used to send them another
+   * way when this channel turns out not to be the one that will carry them.
+   */
+  takeUnsent(): Array<{ parts: Array<string | ArrayBuffer>; lane: SendLane; resolve: () => void; reject: (error: Error) => void }> {
+    const taken: Array<{ parts: Array<string | ArrayBuffer>; lane: SendLane; resolve: () => void; reject: (error: Error) => void }> = [];
+    for (const lane of ["normal", "bulk"] as const) {
+      const kept: Entry[] = [];
+      for (const entry of this.lanes[lane]) {
+        if (entry.next > 0) { kept.push(entry); continue; }
+        this.queuedBytes -= this.remainingBytes(entry);
+        taken.push({ parts: entry.parts, lane, resolve: entry.resolve, reject: entry.reject });
+      }
+      this.lanes[lane] = kept;
+    }
+    return taken;
+  }
+
   /** Reject everything still queued (the peer is gone). */
   fail(error: Error): void {
     this.clearTimer();

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { decodeRelayFrame, decodeRelayLinks, decodeText, encodeRelayFrame, encodeRelayLinks, frameKind, isFrame, relayOverheadBytes, FRAME_RELAY_DELIVER, FRAME_RELAY_LINKS, FRAME_RELAY_SEND } from '../src/net/frames';
+import { decodeRelayFrame, decodeRelayLinks, decodeText, encodeRelayFrame, encodeRelayLinks, frameKind, isFrame, relayOverheadBytes, FRAME_RELAY_DELIVER, FRAME_RELAY_LINKS, FRAME_RELAY_SEND, RELAY_FLAG_BULK, RELAY_FLAG_HANDOVER } from '../src/net/frames';
 
 describe('relay frames', () => {
   it('carries a text message with the id of the other player', () => {
@@ -18,6 +18,17 @@ describe('relay frames', () => {
     const decoded = decodeRelayFrame(encodeRelayFrame(FRAME_RELAY_DELIVER, 'B', bytes))!;
     expect(decoded.isText).toBe(false);
     expect([...decoded.message]).toEqual([0, 1, 2, 255]);
+  });
+
+  it('carries the lane and the end-of-stream mark next to the message type', () => {
+    const plain = decodeRelayFrame(encodeRelayFrame(FRAME_RELAY_SEND, 'B', 'x'))!;
+    expect([plain.isText, plain.bulk, plain.handover]).toEqual([true, false, false]);
+    const bulk = decodeRelayFrame(encodeRelayFrame(FRAME_RELAY_SEND, 'B', new Uint8Array([7]), RELAY_FLAG_BULK))!;
+    expect([bulk.isText, bulk.bulk, bulk.handover]).toEqual([false, true, false]);
+    const mark = decodeRelayFrame(encodeRelayFrame(FRAME_RELAY_DELIVER, 'B', new Uint8Array(0), RELAY_FLAG_HANDOVER))!;
+    expect([mark.isText, mark.bulk, mark.handover, mark.message.byteLength]).toEqual([false, false, true, 0]);
+    // The text flag cannot be forced on a binary message
+    expect(decodeRelayFrame(encodeRelayFrame(FRAME_RELAY_SEND, 'B', new Uint8Array([7]), 1))!.isText).toBe(false);
   });
 
   it('refuses an empty id and truncated frames', () => {

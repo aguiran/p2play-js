@@ -211,6 +211,26 @@ describe('connectionState: one event for the status line of a game', () => {
       lib.stop();
     });
 
+    it('registration refused, then the server closes: disconnected, and the reason stays', async () => {
+      const { lib, states } = await started();
+      sockets[0]._receive({ sys: 'error', code: 'auth_required' });
+      sockets[0].close();
+      expect(states.at(-1)).toEqual({ status: 'disconnected', signaling: 'closed', peers: [], relayed: [], pending: [], reason: 'auth_required' });
+      lib.stop();
+    });
+
+    it('registration refused with reconnection: the reason stays until the link is established again', async () => {
+      const { lib, states } = await started({ reconnect: true, reconnectOptions: { baseMs: 5, maxMs: 5 } });
+      sockets[0]._receive({ sys: 'error', code: 'auth_required' });
+      sockets[0].close();
+      expect(states.at(-1)).toMatchObject({ status: 'reconnecting', signaling: 'reconnecting', reason: 'auth_required' });
+      await new Promise((r) => setTimeout(r, 30));
+      sockets.at(-1)!._open();
+      await flush();
+      expect(states.at(-1)).toEqual({ status: 'connecting', signaling: 'open', peers: [], relayed: [], pending: [] });
+      lib.stop();
+    });
+
     it('onStateChange gives the current state at once, then every change', async () => {
       const signaling = new WebSocketSignaling('A', 'room', 'ws://fake', { reconnect: true, reconnectOptions: { baseMs: 5, maxMs: 5 } });
       const seen: Array<[SignalingStatus, string | undefined]> = [];

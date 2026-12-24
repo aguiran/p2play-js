@@ -145,11 +145,12 @@ export class WebSocketSignaling implements SignalingAdapter {
       if (!this.reconnect) this.rejectOpen(new Error(`Signaling server unreachable: ${this.serverUrl}`));
     }
     if (!this.reconnect) {
-      // Nothing will bring the link back: say so, the peers already connected stay connected
-      if (this.linkState !== "closed") this.setLinkState("closed");
+      // Nothing will bring the link back: say so, the peers already connected stay connected.
+      // What the server refused just before closing (e.g. "auth_required") stays the reason.
+      if (this.linkState !== "closed") this.setLinkState("closed", this.linkReason);
       return;
     }
-    if (this.everOpened) this.setLinkState("reconnecting");
+    if (this.everOpened) this.setLinkState("reconnecting", this.linkReason);
     // A socket failure typically fires both "error" and "close"; only notify the
     // consumer once per disconnect. The flag is cleared on a successful reconnect.
     if (!this.disconnectNotified) {

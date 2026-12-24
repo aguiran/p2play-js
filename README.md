@@ -399,15 +399,16 @@ const multiplayer = new P2PGameLibrary({
 - **When:** a player listed by the roster that has no direct connection after `relay.delayMs` (default 3000 ms) is reached through a relay, as long as a common peer exists. A player that is already talking to us through a relay is accepted at once.
 - **Who relays:** the common peer with the smallest id, that is the host whenever the host is connected to both; otherwise another common peer (e.g. when one of the two *is* the host). A message is passed on once, never from relay to relay.
 - **For the application nothing changes:** a relayed player is a peer like the others. It gets `peerJoin` / `peerLeave`, appears in `getPeerIds()`, takes part in the host election (everyone elects the same host), receives the host's full state, and moves, inventories, deltas, payloads, binary messages, `sendReliable` and transfers reach it. `getPeerConnectionStatus(id)` returns `"relayed"` and the connection state lists it in `relayed`. Its `ping` is the round trip through the relay.
-- **The direct connection keeps being attempted** and takes over silently when it comes up (no `peerLeave` / `peerJoin`).
+- **The direct connection keeps being attempted** and takes over silently when it comes up (no `peerLeave` / `peerJoin`). Reliable messages keep their order across the switch: what a player sends directly waits for the end of what it had sent through the relay.
+- **Nothing is lost while waiting:** the reliable messages queued for a player whose direct connection was being established go through the relay once it is in place.
 - **A relayed player counts in `maxPlayers`.**
 
 Limits to know:
 
 - **It needs a third player.** In a room of two there is nobody to relay: only a TURN server helps. The relay complements TURN, it does not replace it.
 - **Voice is not relayed** (media needs a direct connection): `voice.start()` towards a relayed player is rejected.
-- **The relaying player carries the traffic** of the pair (its bandwidth, and its memory while a large transfer is on its way) and adds its own latency. When it leaves, the two players lose each other until another common peer exists.
-- **Trust:** the receiver cannot check who really sent a relayed message; it trusts the relaying player, which is a member of the room. A relayed message is only accepted for a player of the roster we have no direct connection to.
+- **The relaying player carries the traffic** of the pair (its bandwidth, and its memory while a large transfer is on its way) and adds its own latency. Transfers stay behind the game messages on both hops. When it leaves, the two players lose each other (`peerLeave`) until another common peer exists.
+- **Trust:** the receiver cannot check who really sent a relayed message; it trusts the relaying player, which is a member of the room. A relayed message is only accepted for a player of the roster we have no direct connection to, or whose direct connection is less than 5 seconds old (what was still on its way).
 - **All players must run `v0.6.0`+ with the option on.** A player without it is neither relayed nor used as a relay (older versions ignore the relay frames).
 
 ### Movement: interpolation, extrapolation and collisions (2D/3D)
