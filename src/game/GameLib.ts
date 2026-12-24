@@ -10,6 +10,8 @@ import { isValidNetMessage, readRotation } from "../net/netMessageGuards.js";
 import { STATE_HANDOVER_TIMEOUT_MS } from "../defaults.js";
 import {
   BinarySendOptions,
+  ConnectionState,
+  ConnectionStatus,
   DeltaStateMessage,
   EventHandlerMap,
   EventName,
@@ -26,6 +28,7 @@ import {
   PlayerId,
   SendOptions,
   SharedPayloadMessage,
+  SignalingStatus,
 } from "../types.js";
 
 export class P2PGameLibrary {
@@ -59,6 +62,11 @@ export class P2PGameLibrary {
   private readonly handedOverTo = new Set<PlayerId>();
   /** Players who left and whose entries the host must remove (`cleanupOnPeerLeave`) */
   private readonly pendingCleanup = new Set<PlayerId>();
+  /** Link to the signaling server, as reported by the adapter (or deduced when it does not report it) */
+  private signalingStatus: SignalingStatus = "idle";
+  private signalingReason: string | undefined;
+  /** Last connection state emitted (JSON), to emit `connectionState` only when something changed */
+  private lastConnectionState = "";
 
   constructor(options: GameLibOptions & { signaling: SignalingAdapter }) {
     this.signaling = options.signaling;
@@ -84,7 +92,8 @@ export class P2PGameLibrary {
       options.backpressure,
       this.options.maxPlayers,
       options.timing,
-      options.flowControl
+      options.flowControl,
+      options.relay
     );
     this.localId = options.signaling.localId;
 
@@ -139,7 +148,7 @@ export class P2PGameLibrary {
         const hostIdNow = this.peers.getHostId();
         if (!hostIdNow || hostIdNow !== this.localId) return;
         // Peer may have disconnected before this deferred task runs.
-        if (!this.peers.getPeer(peerId)) return;
+        if (!this.peers.hasPeer(peerId)) return;
         const st = this.state.getState();
         const isNewPlayer = !st.players[peerId];
         if (isNewPlayer) {
@@ -175,6 +184,52 @@ export class P2PGameLibrary {
         queueMicrotask(() => this.pendingCleanup.clear());
       }
     }));
+
+    // Connection state: registered last, so that it is computed once the handlers above have run
+    const refresh = () => this.refreshConnectionState();
+    this.unsubs.push(this.bus.on("roster", refresh), this.bus.on("peerJoin", refresh), this.bus.on("peerLeave", refresh));
+    this.peers.setReachabilityListener(refresh);
+  }
+
+  /**
+   * Where the connection to the room stands: one status for the UI ("connecting", "alone",
+   * "connected", "reconnecting"...), the link to the signaling server, and the players that are
+   * reachable, relayed or still awaited. The `connectionState` event passes the same object
+   * each time it changes. Can be called before `start()` and after `stop()`.
+   */
+  getConnectionState(): ConnectionState {
+    const signaling = this.signalingStatus;
+    if (this.disposed) return { status: "closed", signaling: signaling === "idle" ? "idle" : "closed", peers: [], relayed: [], pending: [] };
+    const peers = this.peers.getConnectedPeerIds();
+    const relayed = this.peers.getRelayedPeerIds();
+    const reachable = new Set(peers);
+    // Without the signaling server the roster is out of date and nobody can connect any more
+    const others = signaling === "open" ? this.peers.getRoster().filter((id) => id !== this.localId) : [];
+    const pending = others.filter((id) => !reachable.has(id));
+    let status: ConnectionStatus;
+    if (signaling === "idle") status = "idle";
+    else if (signaling === "reconnecting") status = "reconnecting";
+    else if (signaling === "closed") status = peers.length > 0 ? "connected" : "disconnected";
+    else if (signaling === "connecting" || !this.rosterSeen) status = "connecting";
+    else if (peers.length > 0) status = "connected";
+    else status = others.length > 0 ? "connecting" : "alone";
+    const state: ConnectionState = { status, signaling, peers, relayed, pending };
+    if (this.signalingReason !== undefined) state.reason = this.signalingReason;
+    return state;
+  }
+
+  private refreshConnectionState(): void {
+    const state = this.getConnectionState();
+    const key = JSON.stringify(state);
+    if (key === this.lastConnectionState) return;
+    this.lastConnectionState = key;
+    this.bus.emit("connectionState", state);
+  }
+
+  private setSignalingStatus(status: SignalingStatus, reason?: string): void {
+    this.signalingStatus = status;
+    this.signalingReason = reason;
+    this.refreshConnectionState();
   }
 
   /** The ping overlay needs a canvas: the one supplied, or one it creates in the page. */
@@ -230,7 +285,7 @@ export class P2PGameLibrary {
 
   /** Send our state to a host that announced it does not hold the room's state (once per connection). */
   private handOverState(to: PlayerId): void {
-    if (this.handedOverTo.has(to) || !this.peers.getPeer(to)) return;
+    if (this.handedOverTo.has(to) || !this.peers.hasPeer(to)) return;
     this.handedOverTo.add(to);
     const msg: FullStateMessage = { t: "state_full", from: this.localId, ts: performance.now(), state: this.state.getState(), handover: true };
     this.peers.send(to, msg);
@@ -273,6 +328,7 @@ export class P2PGameLibrary {
     if (this.disposed) return;
     this.disposed = true;
     this.stopHandoverTimer();
+    this.refreshConnectionState(); // "closed", for whoever still listens
     for (const u of this.unsubs) u();
     this.voice.dispose();
     this.transfers.dispose();
@@ -285,8 +341,23 @@ export class P2PGameLibrary {
 
   async start(): Promise<void> {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
-    await this.peers.createOrJoin();
-    const sig = this.signaling as { setReconnectCallbacks?: (onDisconnect: () => void, onReconnect: () => void) => void };
+    const sig = this.signaling as SignalingAdapter & { setReconnectCallbacks?: (onDisconnect: () => void, onReconnect: () => void) => void };
+    // An adapter that reports the state of its link is believed; for the others it is deduced below
+    const reportsState = typeof sig.onStateChange === "function";
+    this.setSignalingStatus("connecting");
+    if (reportsState) {
+      sig.onStateChange!((status, reason) => {
+        if (!this.disposed) this.setSignalingStatus(status, reason);
+      });
+    }
+    try {
+      await this.peers.createOrJoin();
+    } catch (error) {
+      if (!reportsState && !this.disposed) this.setSignalingStatus("closed");
+      throw error;
+    }
+    if (this.disposed) return;
+    if (!reportsState) this.setSignalingStatus("open");
     if (typeof sig.setReconnectCallbacks === "function") {
       sig.setReconnectCallbacks(
         () => {
@@ -294,9 +365,14 @@ export class P2PGameLibrary {
           this.synced = false;
           this.rosterSeen = false;
           this.stopHandoverTimer();
+          if (!reportsState) this.setSignalingStatus("reconnecting");
           this.peers.handleSignalingDisconnect();
+          this.refreshConnectionState();
         },
-        () => this.state.prepareForResync()
+        () => {
+          this.state.prepareForResync();
+          if (!reportsState) this.setSignalingStatus("open");
+        }
       );
     }
   }
@@ -506,7 +582,7 @@ export class P2PGameLibrary {
     return this.peers.getHostId();
   }
 
-  /** Players the local player is directly connected to right now. */
+  /** Players reachable right now: connected directly or, with the `relay` option, through a common peer. */
   getPeerIds(): PlayerId[] {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
     return this.peers.getConnectedPeerIds();
@@ -523,7 +599,7 @@ export class P2PGameLibrary {
     return this.peers.getRoster();
   }
 
-  /** Where the direct connection to a player stands: "connected", "connecting" or "none". */
+  /** Where the connection to a player stands: "connected", "relayed", "connecting" or "none". */
   getPeerConnectionStatus(peerId: PlayerId): PeerConnectionStatus {
     if (this.disposed) throw new Error("P2PGameLibrary has been disposed");
     return this.peers.getConnectionStatus(peerId);

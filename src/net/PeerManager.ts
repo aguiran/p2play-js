@@ -1,10 +1,10 @@
 import { EventBus } from "../events/EventBus.js";
-import { BACKPRESSURE_THRESHOLD_BYTES, CONNECT_TIMEOUT_MS, MAX_MESSAGE_BYTES, MAX_REASSEMBLED_BYTES, OFFER_RETRY_DELAY_MS, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS, QUEUE_POLL_INTERVAL_MS, RELIABLE_HIGH_WATER_MARK_BYTES, RELIABLE_LOW_WATER_MARK_BYTES } from "../defaults.js";
-import { BackpressureOptions, BackpressureStrategy, DebugOptions, FlowControlOptions, NetMessage, NetMessageMeta, PeerConnectionStatus, PlayerId, PeerTimingOptions, SendDebugInfo, SendOptions, SerializationStrategy } from "../types.js";
+import { BACKPRESSURE_THRESHOLD_BYTES, CONNECT_TIMEOUT_MS, MAX_MESSAGE_BYTES, MAX_REASSEMBLED_BYTES, OFFER_RETRY_DELAY_MS, PENDING_OFFER_TIMEOUT_MS, PING_INTERVAL_MS, QUEUE_POLL_INTERVAL_MS, RELAY_DELAY_MS, RELAY_HANDOVER_GRACE_MS, RELAY_MAX_LINKS, RELIABLE_HIGH_WATER_MARK_BYTES, RELIABLE_LOW_WATER_MARK_BYTES } from "../defaults.js";
+import { BackpressureOptions, BackpressureStrategy, DebugOptions, FlowControlOptions, NetMessage, NetMessageMeta, PeerConnectionStatus, PlayerId, PeerTimingOptions, RelayOptions, SendDebugInfo, SendOptions, SerializationStrategy, SignalingStatus } from "../types.js";
 import { createSerializer, Serializer } from "./serialization.js";
 import { ReliableSendQueue, SendLane } from "./ReliableSendQueue.js";
 import { isSafePlayerId } from "./netMessageGuards.js";
-import { byteLengthOf, decodeBinaryFrame, decodeFragment, decodeText, encodeBinaryFrame, exactBuffer, fragmentMessage, frameKind, isFrame, toArrayBuffer, FRAME_BINARY, FRAME_FRAGMENT } from "./frames.js";
+import { byteLengthOf, decodeBinaryFrame, decodeFragment, decodeRelayFrame, decodeRelayLinks, decodeText, encodeBinaryFrame, encodeRelayFrame, encodeRelayLinks, exactBuffer, fragmentMessage, frameKind, isFrame, relayOverheadBytes, toArrayBuffer, FRAME_BINARY, FRAME_FRAGMENT, FRAME_RELAY_DELIVER, FRAME_RELAY_LINKS, FRAME_RELAY_SEND } from "./frames.js";
 
 export interface SignalingAdapter {
   // Minimal adapter interface to exchange SDP and ICE via any channel (WS, REST, etc.)
@@ -17,6 +17,13 @@ export interface SignalingAdapter {
   onRoster(cb: (roster: PlayerId[]) => void): void;
   sendIceCandidate(candidate: RTCIceCandidateInit, to?: PlayerId): Promise<void>;
   close?(): void;
+  /**
+   * Optional: report the state of the link to the signaling server ("connecting", "open",
+   * "reconnecting", "closed") and the error code that explains it, at once with the current
+   * state, then on every change. Feeds the `connectionState` event. Without it, the link is
+   * taken as open once `register()` has resolved.
+   */
+  onStateChange?(cb: (state: SignalingStatus, reason?: string) => void): void;
 }
 
 export interface PeerInfo {
@@ -39,6 +46,15 @@ export interface PeerInfo {
   fragments?: Map<number, { count: number; isText: boolean; parts: Uint8Array[]; bytes: number }>;
   /** Next message id for outgoing fragmented messages */
   nextFragmentId?: number;
+}
+
+/** A player reached through a common peer, for lack of a direct connection (`relay` option). */
+interface RelayedPeer {
+  id: PlayerId;
+  /** The directly connected peer that passes the messages on */
+  via: PlayerId;
+  pingMs: number;
+  lastPongTs?: number;
 }
 
 /** Handler for a binary frame kind (body starts after the 2-byte frame prefix is included in `frame`). */
@@ -105,8 +121,24 @@ export class PeerManager {
   private mediaHooks: MediaNegotiationHooks = {};
   private readonly flowControl: Required<FlowControlOptions>;
   private frameHandlers: Map<number, FrameHandler> = new Map();
+  private readonly relayEnabled: boolean;
+  private readonly relayDelayMs: number;
+  /** Players reached through a common peer. Never holds a player whose direct connection is established. */
+  private relayed: Map<PlayerId, RelayedPeer> = new Map();
+  /** For each directly connected peer that relays: the players it is connected to and relays for. */
+  private links: Map<PlayerId, Set<PlayerId>> = new Map();
+  /** Roster players without an established direct connection, and since when (`performance.now()`). */
+  private missingSince: Map<PlayerId, number> = new Map();
+  /** When the direct connection of a previously relayed player came up. */
+  private directSince: Map<PlayerId, number> = new Map();
+  private relayTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Last list of links sent to everyone (JSON), to send it again only when it changes. */
+  private advertisedLinks = "";
+  /** Relayed moves held back by backpressure, by target: the next one replaces them ("coalesce-moves"). */
+  private heldRelayedMoves: WeakMap<ArrayBuffer, PlayerId> = new WeakMap();
+  private reachabilityListener: (() => void) | undefined;
 
-constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: SerializationStrategy = "json", iceServers?: RTCIceServer[], debug?: DebugOptions, backpressure?: BackpressureOptions, maxPlayers?: number, timing?: PeerTimingOptions, flowControl?: FlowControlOptions) {
+constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: SerializationStrategy = "json", iceServers?: RTCIceServer[], debug?: DebugOptions, backpressure?: BackpressureOptions, maxPlayers?: number, timing?: PeerTimingOptions, flowControl?: FlowControlOptions, relay?: RelayOptions) {
     this.bus = bus;
     this.signaling = signaling;
     this.localId = signaling.localId;
@@ -127,15 +159,40 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     maxMessageBytes: flowControl?.maxMessageBytes ?? MAX_MESSAGE_BYTES,
     maxReassembledBytes: flowControl?.maxReassembledBytes ?? MAX_REASSEMBLED_BYTES,
   };
+  this.relayEnabled = relay?.enabled === true;
+  this.relayDelayMs = Math.max(0, relay?.delayMs ?? RELAY_DELAY_MS);
   }
 
+  /** Peers with a connection (established or answered and still connecting), plus the relayed ones. */
   getPeerIds(): PlayerId[] {
-    return Array.from(this.peers.keys());
+    const ids = Array.from(this.peers.keys());
+    for (const id of this.relayed.keys()) if (!this.peers.has(id)) ids.push(id);
+    return ids;
   }
 
-  /** Peers whose connection is established (the ones announced by `peerJoin` and not gone since). */
+  /**
+   * Peers that are reachable: connection established, or relayed by a common peer (the ones
+   * announced by `peerJoin` and not gone since).
+   */
   getConnectedPeerIds(): PlayerId[] {
-    return [...this.peers.values()].filter((info) => info.joined).map((info) => info.id);
+    const ids = [...this.peers.values()].filter((info) => info.joined).map((info) => info.id);
+    for (const id of this.relayed.keys()) ids.push(id);
+    return ids;
+  }
+
+  /** Reachable peers whose messages go through a common peer. */
+  getRelayedPeerIds(): PlayerId[] {
+    return [...this.relayed.keys()];
+  }
+
+  /** True when messages can be addressed to this player: it has a connection (even still connecting) or a relay. */
+  hasPeer(id: PlayerId): boolean {
+    return this.peers.has(id) || this.relayed.has(id);
+  }
+
+  /** Called when a reachable peer switches from relayed to direct, which no `peerJoin` announces. */
+  setReachabilityListener(listener: (() => void) | undefined): void {
+    this.reachabilityListener = listener;
   }
 
   /** Last roster received from the signaling server. */
@@ -144,6 +201,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   }
 
   getConnectionStatus(id: PlayerId): PeerConnectionStatus {
+    if (this.relayed.has(id)) return "relayed";
     const info = this.currentConnection(id);
     if (!info) return "none";
     return info.joined ? "connected" : "connecting";
@@ -180,7 +238,9 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           try { info.rtc.close(); } catch {}
           this.peers.delete(pid);
           this.releaseQueues(info);
+          this.links.delete(pid);
           removedPeers = true;
+          // A relayed player is announced gone by updateRelays() below
           if (info.joined) this.bus.emit("peerLeave", pid);
         }
       }
@@ -210,8 +270,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         if (!isSafePlayerId(pid)) continue;
         // Connected, or an attempt is already under way: that peer holds its slot, nothing to do
         if (this.currentConnection(pid)) continue;
-        // Capacity check: do not initiate beyond max remote peers allowed
-        if (this.getInUseRemoteSlots() >= this.getMaxRemotePeers()) {
+        // Capacity check: do not initiate beyond max remote peers allowed (a relayed player already holds its slot)
+        if (this.getInUseRemoteSlots(pid) >= this.getMaxRemotePeers()) {
           if (this.maxPlayers) this.bus.emit("maxCapacityReached", this.maxPlayers);
           continue;
         }
@@ -220,6 +280,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           this.createOfferTo(pid).catch(() => {});
         }
       }
+      if (removedPeers) this.advertiseLinks();
+      this.updateRelays();
       this.bus.emit("roster", [...roster]);
     });
     const onDescription = async (desc: RTCSessionDescriptionInit, from: PlayerId): Promise<void> => {
@@ -263,7 +325,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           info = undefined;
         }
         // Capacity check: ignore offers if at capacity (a pending attempt from the same peer is about to be replaced, so it does not count)
-        const replacedSlots = !info && this.pendingResponders.has(from) ? 1 : 0;
+        const replacedSlots = !info && (this.pendingResponders.has(from) || this.relayed.has(from)) ? 1 : 0;
         if (this.getInUseRemoteSlots() - replacedSlots >= this.getMaxRemotePeers()) {
           if (this.maxPlayers) this.bus.emit("maxCapacityReached", this.maxPlayers);
           return;
@@ -363,8 +425,18 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
           this.clearConnectTimeout(info.id);
           if (this.pendingResponders.get(info.id) === info) this.pendingResponders.delete(info.id);
           this.peers.set(info.id, info);
+          this.missingSince.delete(info.id);
+          // A player already reachable through a relay stays joined: the direct connection takes over silently
+          const wasRelayed = this.relayed.delete(info.id);
+          if (wasRelayed) this.directSince.set(info.id, performance.now());
           this.electHost();
-          this.bus.emit("peerJoin", info.id);
+          if (wasRelayed) {
+            try { this.reachabilityListener?.(); } catch {}
+          } else {
+            this.bus.emit("peerJoin", info.id);
+          }
+          this.advertiseLinks(info);
+          this.updateRelays();
           // No global offer anymore
         }
       } else if (rtc.connectionState === "disconnected" || rtc.connectionState === "failed" || rtc.connectionState === "closed") {
@@ -385,14 +457,22 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         this.clearConnectTimeout(info.id);
         const existed = this.peers.delete(info.id);
         if (existed) this.releaseQueues(info);
-        if (existed && info.joined) {
+        const wasJoined = existed && !!info.joined;
+        if (wasJoined) {
           info.joined = false;
+          this.links.delete(info.id);
+          this.directSince.delete(info.id);
           this.bus.emit("peerLeave", info.id);
         }
-        // host migration: if we lost host, re-elect
-        if (this.hostId === info.id) {
+        // host migration: if we lost host, re-elect (a host still reached through a relay is not lost)
+        if (this.hostId === info.id && !this.relayed.has(info.id)) {
           this.hostId = undefined;
           this.electHost();
+        }
+        if (wasJoined) {
+          // What we relay for changed, and so did the players that peer relayed for us
+          this.advertiseLinks();
+          this.updateRelays();
         }
         if (rtc.connectionState !== "disconnected") {
           // "disconnected" may still recover on its own; "failed"/"closed" will not:
@@ -535,7 +615,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     const timer = setTimeout(() => {
       this.retryTimers.delete(targetId);
       if (!this.shouldInitiateTo(targetId)) return;
-      if (this.getInUseRemoteSlots() >= this.getMaxRemotePeers()) return;
+      if (this.getInUseRemoteSlots(targetId) >= this.getMaxRemotePeers()) return;
       if (this.debug.enabled) console.debug("[p2play] retrying offer:", targetId);
       this.createOfferTo(targetId).catch(() => {});
     }, this.offerRetryDelayMs);
@@ -650,6 +730,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     this.clearConnectTimeout(info.id);
     this.peers.delete(info.id);
     this.releaseQueues(info);
+    this.links.delete(info.id);
+    this.directSince.delete(info.id);
     try { info.rtc.close(); } catch {}
     if (info.joined) {
       info.joined = false;
@@ -657,6 +739,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     }
     if (this.hostId === info.id) this.hostId = undefined;
     this.electHost();
+    this.advertiseLinks();
+    this.updateRelays();
   }
 
   /** Negotiation back to "stable": notify the media layer and replay any queued renegotiation. */
@@ -712,6 +796,7 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
   }
 
   private electHost() {
+    // Relayed players take part: everyone in the room must elect the same host, whatever its own links
     const all = [this.localId, ...this.getPeerIds()];
     const newHost = all.reduce((min, id) => (this.comparePlayerIds(id, min) < 0 ? id : min));
     const hasPeers = this.getPeerIds().length > 0;
@@ -753,6 +838,11 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       this.releaseQueues(info);
       if (info.joined) this.bus.emit("peerLeave", pid);
     }
+    for (const pid of [...this.relayed.keys()]) {
+      this.relayed.delete(pid);
+      this.bus.emit("peerLeave", pid);
+    }
+    this.resetRelayState();
     this.bufferedRemoteIce.clear();
     this.hostId = undefined;
     this.hostConfirmedWithPeers = false;
@@ -779,13 +869,13 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       const m = msg as Record<string, unknown>;
       if (m.t === "ping" && typeof m.ts === "number") {
         // The channel may be closing by the time the ping is read
-        try { this.getPeer(from)?.dcUnreliable?.send(JSON.stringify({ t: "pong", ts: m.ts })); } catch {}
+        try { this.sendProbe(from, JSON.stringify({ t: "pong", ts: m.ts })); } catch {}
         return;
       }
       if (m.t === "pong" && typeof m.ts === "number") {
         const now = performance.now();
         const rtt = now - m.ts;
-        const peer = this.getPeer(from);
+        const peer = this.relayed.get(from) ?? this.getPeer(from);
         if (peer) {
           peer.pingMs = rtt;
           peer.lastPongTs = now;
@@ -835,9 +925,211 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       try { info.rtc.close(); } catch {}
     }
     this.pendingResponders.clear();
+    this.relayed.clear();
+    this.resetRelayState();
+    this.reachabilityListener = undefined;
     this.bufferedRemoteIce.clear();
     this.hostId = undefined;
     this.hostConfirmedWithPeers = false;
+  }
+
+  // --- Relay through a common peer -------------------------------------------------------
+
+  /** Forget everything the relay knows; the relayed players themselves are dealt with by the caller. */
+  private resetRelayState(): void {
+    if (this.relayTimer !== undefined) { clearTimeout(this.relayTimer); this.relayTimer = undefined; }
+    this.links.clear();
+    this.missingSince.clear();
+    this.directSince.clear();
+    this.advertisedLinks = "";
+  }
+
+  /**
+   * Tell the peers we are connected to which players we can pass messages on to: the peers
+   * whose connection is established and that relay too (they sent their own list). Sent to
+   * everyone when the list changes, or to one peer that just connected.
+   */
+  private advertiseLinks(onlyTo?: PeerInfo): void {
+    if (!this.relayEnabled || this.disposed) return;
+    const joined = [...this.peers.values()].filter((info) => info.joined);
+    const list = joined.filter((info) => this.links.has(info.id)).map((info) => info.id).sort();
+    const frame = encodeRelayLinks(list);
+    const key = JSON.stringify(list);
+    const changed = key !== this.advertisedLinks;
+    this.advertisedLinks = key;
+    for (const info of joined) {
+      if (changed || info === onlyTo) this.enqueueReliable(info, frame, "normal").catch(() => {});
+    }
+  }
+
+  /** The common peer to go through for a player: the one with the smallest id, that is the host when it is one of them. */
+  private pickRelay(target: PlayerId): PlayerId | undefined {
+    let best: PlayerId | undefined;
+    for (const [via, reachable] of this.links) {
+      if (via === target || !reachable.has(target) || !this.peers.get(via)?.joined) continue;
+      if (best === undefined || this.comparePlayerIds(via, best) < 0) best = via;
+    }
+    return best;
+  }
+
+  /**
+   * Decide which roster players are reached through a relay: those without an established
+   * direct connection for `relay.delayMs` (or that already reach us through a relay), as long
+   * as a common peer relays for them. Emits `peerJoin` / `peerLeave` for them like for any
+   * peer, and elects the host among everyone reachable.
+   */
+  private updateRelays(heardFrom?: PlayerId): void {
+    if (!this.relayEnabled || this.disposed) return;
+    if (this.relayTimer !== undefined) { clearTimeout(this.relayTimer); this.relayTimer = undefined; }
+    const now = performance.now();
+    const left: PlayerId[] = [];
+    const joined: PlayerId[] = [];
+    let nextCheckMs = Number.POSITIVE_INFINITY;
+    for (const id of [...this.missingSince.keys()]) {
+      if (!this.lastRoster.has(id)) this.missingSince.delete(id);
+    }
+    for (const id of [...this.relayed.keys()]) {
+      if (!this.lastRoster.has(id)) { this.relayed.delete(id); left.push(id); }
+    }
+    for (const id of this.lastRoster) {
+      if (id === this.localId || !isSafePlayerId(id)) continue;
+      if (this.peers.get(id)?.joined) continue;
+      let since = this.missingSince.get(id);
+      if (since === undefined) { since = now; this.missingSince.set(id, since); }
+      const current = this.relayed.get(id);
+      const via = this.pickRelay(id);
+      if (via === undefined) {
+        if (current) { this.relayed.delete(id); left.push(id); }
+        continue;
+      }
+      if (current) { current.via = via; continue; }
+      const waitMs = since + this.relayDelayMs - now;
+      if (waitMs > 0 && id !== heardFrom) { nextCheckMs = Math.min(nextCheckMs, waitMs); continue; }
+      if (this.getInUseRemoteSlots(id) >= this.getMaxRemotePeers()) continue;
+      this.relayed.set(id, { id, via, pingMs: 0 });
+      // What was queued for a direct connection that is not coming would arrive out of date
+      const attempt = this.peers.get(id);
+      if (attempt) { attempt.outboxUnreliable = []; attempt.outboxReliable = []; }
+      joined.push(id);
+    }
+    if (Number.isFinite(nextCheckMs)) {
+      this.relayTimer = setTimeout(() => { this.relayTimer = undefined; this.updateRelays(); }, Math.ceil(nextCheckMs));
+    }
+    // Same order as for direct peers: peerLeave before the election it triggers, hostChange before peerJoin
+    for (const id of left) this.bus.emit("peerLeave", id);
+    if (left.length || joined.length) this.electHost();
+    for (const id of joined) this.bus.emit("peerJoin", id);
+  }
+
+  /** A peer told us which players it is connected to and relays for. */
+  private handleRelayLinks(from: PlayerId, frame: Uint8Array): void {
+    const list = decodeRelayLinks(frame);
+    if (!list || !this.peers.get(from)?.joined) return;
+    const ids = list.filter((id) => isSafePlayerId(id) && id !== from && id !== this.localId).slice(0, RELAY_MAX_LINKS);
+    const known = this.links.has(from);
+    this.links.set(from, new Set(ids));
+    // First list of that peer: it relays, so we can now announce that we pass messages on to it
+    if (!known) this.advertiseLinks();
+    this.updateRelays();
+  }
+
+  /** We are the common peer: pass a message on to the player it is meant for, once. */
+  private forwardRelayed(from: PlayerId, frame: Uint8Array, kind?: "unreliable" | "reliable"): void {
+    const request = decodeRelayFrame(frame);
+    if (!request || !this.peers.get(from)?.joined) return;
+    const target = this.peers.get(request.peerId);
+    // Only between two peers we are connected to, and only to a peer that understands relayed messages
+    if (!target?.joined || target.id === from || !this.links.has(target.id)) return;
+    let out: Uint8Array;
+    try {
+      out = encodeRelayFrame(FRAME_RELAY_DELIVER, from, request.isText ? decodeText(request.message) : request.message);
+    } catch {
+      return;
+    }
+    if (kind === "unreliable") {
+      try { this.trySend(target.dcUnreliable, exactBuffer(out), true); } catch {}
+    } else {
+      this.enqueueReliable(target, out, "normal").catch(() => {});
+    }
+  }
+
+  /** A common peer passed a message on: process it as if its sender had sent it to us directly. */
+  private acceptRelayed(via: PlayerId, frame: Uint8Array, kind?: "unreliable" | "reliable"): void {
+    const delivery = decodeRelayFrame(frame);
+    if (!delivery || !this.peers.get(via)?.joined) return;
+    const source = delivery.peerId;
+    if (source === this.localId || source === via || !isSafePlayerId(source) || !this.lastRoster.has(source)) return;
+    // A relayed message carries one message, never another relayed one nor a part of one
+    const { message } = delivery;
+    if (!delivery.isText && isFrame(message)) {
+      const inner = frameKind(message);
+      if (inner === FRAME_RELAY_SEND || inner === FRAME_RELAY_DELIVER || inner === FRAME_RELAY_LINKS || inner === FRAME_FRAGMENT) return;
+    }
+    if (!this.relayed.has(source)) {
+      if (this.peers.get(source)?.joined) {
+        // Connected directly: only what was already on its way through the relay is still accepted
+        const directSince = this.directSince.get(source);
+        if (directSince === undefined || performance.now() - directSince > RELAY_HANDOVER_GRACE_MS) return;
+      } else {
+        // That player already reaches us through this peer: no need to wait any longer on our side
+        const reachable = this.links.get(via);
+        if (!reachable) return;
+        reachable.add(source);
+        this.updateRelays(source);
+        if (!this.relayed.has(source)) return;
+      }
+    }
+    this.onMessage(source, delivery.isText ? decodeText(message) : toArrayBuffer(message), kind);
+  }
+
+  /** The connection that carries what is sent to a player, when it is a relayed one. */
+  private relayFor(id: PlayerId): PeerInfo | undefined {
+    const relayed = this.relayed.get(id);
+    return relayed ? this.peers.get(relayed.via) : undefined;
+  }
+
+  private wrapForRelay(target: PlayerId, payload: string | ArrayBuffer | Uint8Array): Uint8Array {
+    return encodeRelayFrame(FRAME_RELAY_SEND, target, payload instanceof ArrayBuffer ? new Uint8Array(payload) : payload);
+  }
+
+  /**
+   * Send a game message to a relayed player through its relay. Returns true when it was handed
+   * to a channel, false when it waits (send queue, or held back until the channel opens or drains).
+   */
+  private sendThroughRelay(target: PlayerId, payload: string | ArrayBuffer, message: NetMessage, kind: "unreliable" | "reliable"): boolean {
+    const via = this.relayFor(target);
+    if (!via) return false;
+    const frame = exactBuffer(this.wrapForRelay(target, payload));
+    if (kind === "reliable" && this.flowControl.reliable) {
+      this.enqueueReliable(via, frame, "normal").catch(() => {});
+      return false;
+    }
+    if (this.sendOrHold(via, frame, kind)) return true;
+    const outboxKey = kind === "unreliable" ? "outboxUnreliable" : "outboxReliable";
+    const outbox = (via[outboxKey] ??= []);
+    if (message.t === "move") {
+      if (this.backpressure.strategy === "coalesce-moves") {
+        // The held move of that player is out of date: the new one takes its place
+        const index = outbox.findIndex((held) => typeof held !== "string" && this.heldRelayedMoves.get(held) === target);
+        this.heldRelayedMoves.set(frame, target);
+        if (index >= 0) { outbox[index] = frame; return false; }
+      } else if (this.backpressure.strategy === "drop-moves" && (via.dcUnreliable?.bufferedAmount ?? 0) > this.backpressure.thresholdBytes) {
+        return false;
+      }
+    }
+    outbox.push(frame);
+    return false;
+  }
+
+  /** Ping / pong: straight to the peer's unreliable channel, or through its relay. Never held back. */
+  private sendProbe(to: PlayerId, text: string): void {
+    const via = this.relayFor(to);
+    if (via) {
+      if (via.dcUnreliable?.readyState === "open") via.dcUnreliable.send(exactBuffer(this.wrapForRelay(to, text)));
+      return;
+    }
+    const dc = this.peers.get(to)?.dcUnreliable;
+    if (dc?.readyState === "open") dc.send(text);
   }
 
   private pickChannel(msg: NetMessage, options?: SendOptions): "unreliable" | "reliable" {
@@ -851,6 +1143,8 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     let delivered = 0;
     let queued = 0;
     for (const peer of this.peers.values()) {
+      // A relayed player is not reached through its own (still connecting) connection
+      if (this.relayed.has(peer.id)) continue;
       if (kind === "reliable" && this.flowControl.reliable) {
         this.enqueueReliable(peer, payload, "normal").catch(() => {});
         queued++;
@@ -865,15 +1159,23 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
         queued++;
       }
     }
+    for (const target of this.relayed.keys()) {
+      if (this.sendThroughRelay(target, payload, message, kind)) delivered++;
+      else queued++;
+    }
     this.maybeDebug({ type: "broadcast", to: "all", payloadBytes: this.sizeOf(payload), delivered, queued, channel: kind, serialization: this.serializationStrategy, timestamp: performance.now() });
   }
 
   send(to: PlayerId, message: NetMessage, options?: SendOptions): void {
-    const peer = this.peers.get(to);
+    const relayed = this.relayed.has(to);
+    const peer = relayed ? undefined : this.peers.get(to);
     const payload = this.serializer.encode(message);
     const kind = this.pickChannel(message, options);
     let delivered = 0, queued = 0;
-    if (peer && kind === "reliable" && this.flowControl.reliable) {
+    if (relayed) {
+      if (this.sendThroughRelay(to, payload, message, kind)) delivered = 1;
+      else queued = 1;
+    } else if (peer && kind === "reliable" && this.flowControl.reliable) {
       this.enqueueReliable(peer, payload, "normal").catch(() => {});
       queued = 1;
     } else if (peer && this.sendOrHold(peer, payload, kind)) {
@@ -894,6 +1196,11 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
    * rejects when the peer is unknown or leaves first.
    */
   sendQueued(to: PlayerId, payload: string | Uint8Array, lane: SendLane = "normal"): Promise<void> {
+    if (this.relayed.has(to)) {
+      const via = this.relayFor(to);
+      if (!via) return Promise.reject(new Error(`Cannot send: unknown peer "${to}"`));
+      return this.enqueueReliable(via, this.wrapForRelay(to, payload), lane);
+    }
     const peer = this.peers.get(to);
     if (!peer) return Promise.reject(new Error(`Cannot send: unknown peer "${to}"`));
     return this.enqueueReliable(peer, payload, lane);
@@ -911,15 +1218,14 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
    * unreliable channel, or are dropped when it is not open or saturated.
    */
   sendBinary(to: PlayerId, data: Uint8Array, channel?: string, options?: { unreliable?: boolean }): Promise<void> {
-    const peer = this.peers.get(to);
-    if (!peer) return Promise.reject(new Error(`Cannot send: unknown peer "${to}"`));
+    if (!this.hasPeer(to)) return Promise.reject(new Error(`Cannot send: unknown peer "${to}"`));
     let frame: Uint8Array;
     try {
       frame = encodeBinaryFrame(channel, data);
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.sendBinaryFrame(peer, frame, options);
+    return this.sendBinaryFrame(to, frame, options);
   }
 
   /**
@@ -934,28 +1240,41 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     } catch (error) {
       return Promise.reject(error);
     }
-    const sends = [...this.peers.values()].map((peer) => this.sendBinaryFrame(peer, frame, options));
+    const sends = this.getPeerIds().map((id) => this.sendBinaryFrame(id, frame, options));
     return Promise.allSettled(sends).then(() => undefined);
   }
 
-  private sendBinaryFrame(peer: PeerInfo, frame: Uint8Array, options?: { unreliable?: boolean }): Promise<void> {
-    if (!options?.unreliable) return this.enqueueReliable(peer, frame, "normal");
-    if (frame.byteLength > this.maxMessageBytesFor(peer)) {
-      return Promise.reject(new Error(`Unreliable binary message too large: ${frame.byteLength} bytes`));
+  private sendBinaryFrame(to: PlayerId, frame: Uint8Array, options?: { unreliable?: boolean }): Promise<void> {
+    if (!options?.unreliable) return this.sendQueued(to, frame, "normal");
+    // Through a relay, the frame travels wrapped: that is what has to fit in one message
+    const relayed = this.relayed.has(to);
+    const peer = relayed ? this.relayFor(to) : this.peers.get(to);
+    if (!peer) return Promise.reject(new Error(`Cannot send: unknown peer "${to}"`));
+    const out = relayed ? this.wrapForRelay(to, frame) : frame;
+    if (out.byteLength > this.maxMessageBytesFor(peer)) {
+      return Promise.reject(new Error(`Unreliable binary message too large: ${out.byteLength} bytes`));
     }
-    this.trySend(peer.dcUnreliable, exactBuffer(frame), true);
+    this.trySend(peer.dcUnreliable, exactBuffer(out), true);
     return Promise.resolve();
   }
 
-  /** Bytes for this peer's reliable channel that are still waiting: in the queue plus in the channel's own buffer. */
+  /**
+   * Bytes for this peer's reliable channel that are still waiting: in the queue plus in the
+   * channel's own buffer. For a relayed player: what waits towards its relay.
+   */
   getReliableBacklog(to: PlayerId): number {
-    const peer = this.peers.get(to);
+    const peer = this.relayed.has(to) ? this.relayFor(to) : this.peers.get(to);
     if (!peer) return 0;
     return (peer.sendQueue?.pendingBytes ?? 0) + (peer.dcReliable?.bufferedAmount ?? 0);
   }
 
   /** Largest single message that can be sent to this peer (configured limit, capped by what the connection reports). */
   getMaxMessageBytes(to: PlayerId): number {
+    if (this.relayed.has(to)) {
+      // Leave room for the relay header, so that a full-size message is not split on the way
+      const via = this.relayFor(to);
+      return (via ? this.maxMessageBytesFor(via) : this.flowControl.maxMessageBytes) - relayOverheadBytes(to);
+    }
     const peer = this.peers.get(to);
     return peer ? this.maxMessageBytesFor(peer) : this.flowControl.maxMessageBytes;
   }
@@ -1009,6 +1328,14 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     }
     if (type === FRAME_FRAGMENT) {
       this.handleFragment(from, frame, kind);
+      return;
+    }
+    if (type === FRAME_RELAY_LINKS || type === FRAME_RELAY_SEND || type === FRAME_RELAY_DELIVER) {
+      // Without the option, relay frames are ignored: this peer neither relays nor is relayed
+      if (!this.relayEnabled) return;
+      if (type === FRAME_RELAY_LINKS) this.handleRelayLinks(from, frame);
+      else if (type === FRAME_RELAY_SEND) this.forwardRelayed(from, frame, kind);
+      else this.acceptRelayed(from, frame, kind);
       return;
     }
     const handler = this.frameHandlers.get(type);
@@ -1106,6 +1433,9 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
       for (const peer of this.peers.values()) {
         if (peer.dcUnreliable?.readyState === "open") peer.dcUnreliable.send(ping);
       }
+      for (const target of this.relayed.keys()) {
+        try { this.sendProbe(target, ping); } catch {}
+      }
     }, this.pingIntervalMs);
   }
 
@@ -1114,9 +1444,16 @@ constructor(bus: EventBus, signaling: SignalingAdapter, serializationStrategy: S
     return Math.max(0, this.maxPlayers - 1);
   }
 
-  private getInUseRemoteSlots(): number {
-    // Count connected peers plus pending attempts (both sides) to avoid overshooting capacity
-    return this.peers.size + this.pendingInitiators.size + this.pendingResponders.size;
+  /**
+   * Remote slots in use: connected peers, pending attempts (both sides) and relayed players, to
+   * avoid overshooting capacity. `except`: a player whose own slot must not count against it.
+   */
+  private getInUseRemoteSlots(except?: PlayerId): number {
+    let slots = this.peers.size + this.pendingInitiators.size + this.pendingResponders.size;
+    // A relayed player whose direct connection is being attempted is already counted
+    for (const id of this.relayed.keys()) if (!this.currentConnection(id)) slots++;
+    if (except !== undefined && (this.relayed.has(except) || this.currentConnection(except))) slots--;
+    return slots;
   }
 }
 

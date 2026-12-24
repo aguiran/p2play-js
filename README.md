@@ -60,6 +60,12 @@ const multiplayer = new P2PGameLibrary({
   //   { urls: ['stun:stun.l.google.com:19302'] },
   //   { urls: ['turn:turn.example.com:3478'], username: 'user', credential: 'pass' }
   // ],
+  // relay: { enabled: true }, // players who cannot connect directly go through a common peer (since v0.6.0)
+});
+
+// One event for the status line of the game (since v0.6.0); subscribe before start()
+multiplayer.on("connectionState", ({ status }) => {
+  // "connecting" | "alone" | "connected" | "reconnecting" | "disconnected" | "closed"
 });
 
 await multiplayer.start();
@@ -120,6 +126,8 @@ multiplayer.setStateAndBroadcast("playerA", [
 - Consistency strategy: `timestamp`
 - Event handling: movement, inventories, transfers, shared payloads
 - Ping overlay: per-peer latency, simple chart
+- **Connection state** (since `v0.6.0`): one `connectionState` event tells where the connection to the room stands, including when the signaling server is lost
+- **Relay through a common peer** (since `v0.6.0`, opt-in): two players who cannot connect directly still play together when a third one is connected to both
 
 ### Dual DataChannels (reliable / unreliable)
 
@@ -376,6 +384,32 @@ Dev vs Prod note
 
 Tip: deploy a TURN server (e.g., coturn) if your users are often behind strict networks.
 
+#### Relay through a common peer
+
+Without a TURN server, two players behind strict networks (enterprise, hotel, some mobile carriers) cannot connect to each other: in a full mesh they simply never see each other, while both play with everyone else. Since `v0.6.0` the library can route their messages through a player connected to both:
+
+```ts
+const multiplayer = new P2PGameLibrary({
+  signaling,
+  relay: { enabled: true }, // every player of the room must enable it
+  // relay: { enabled: true, delayMs: 3000 }, // default delay shown
+});
+```
+
+- **When:** a player listed by the roster that has no direct connection after `relay.delayMs` (default 3000 ms) is reached through a relay, as long as a common peer exists. A player that is already talking to us through a relay is accepted at once.
+- **Who relays:** the common peer with the smallest id, that is the host whenever the host is connected to both; otherwise another common peer (e.g. when one of the two *is* the host). A message is passed on once, never from relay to relay.
+- **For the application nothing changes:** a relayed player is a peer like the others. It gets `peerJoin` / `peerLeave`, appears in `getPeerIds()`, takes part in the host election (everyone elects the same host), receives the host's full state, and moves, inventories, deltas, payloads, binary messages, `sendReliable` and transfers reach it. `getPeerConnectionStatus(id)` returns `"relayed"` and the connection state lists it in `relayed`. Its `ping` is the round trip through the relay.
+- **The direct connection keeps being attempted** and takes over silently when it comes up (no `peerLeave` / `peerJoin`).
+- **A relayed player counts in `maxPlayers`.**
+
+Limits to know:
+
+- **It needs a third player.** In a room of two there is nobody to relay: only a TURN server helps. The relay complements TURN, it does not replace it.
+- **Voice is not relayed** (media needs a direct connection): `voice.start()` towards a relayed player is rejected.
+- **The relaying player carries the traffic** of the pair (its bandwidth, and its memory while a large transfer is on its way) and adds its own latency. When it leaves, the two players lose each other until another common peer exists.
+- **Trust:** the receiver cannot check who really sent a relayed message; it trusts the relaying player, which is a member of the room. A relayed message is only accepted for a player of the roster we have no direct connection to.
+- **All players must run `v0.6.0`+ with the option on.** A player without it is neither relayed nor used as a relay (older versions ignore the relay frames).
+
 ### Movement: interpolation, extrapolation and collisions (2D/3D)
 
 - `MovementSystem` applies light interpolation and capped extrapolation from `velocity`.
@@ -628,14 +662,52 @@ Since `v0.2.1`, mutation events fire on the sender and on receiving peers (the s
 | ping             | (playerId, ms)                                     | RTT to peer              |
 | maxCapacityReached | (maxPlayers)                                     | Capacity reached; new connections refused |
 | roster           | (playerIds)                                        | List of players in the room, as sent by the signaling server |
+| connectionState  | (state)                                            | The connection to the room changed: `{ status, signaling, peers, relayed, pending, reason? }` (see "Connection state") |
 
 Voice events live on a dedicated emitter (`multiplayer.voice.on(...)`): `remoteStream`, `remoteStreamRemoved`, `state`, `error` — see "Selective peer voice" above. Transfer events live on `multiplayer.transfers.on(...)`: `offer`, `progress`, `complete`, `error`.
 
+### Connection state
+
+Since `v0.6.0`, one event tells where the connection to the room stands, so that a game can show "connecting…", "waiting for players", "reconnecting…" without polling several methods:
+
+```ts
+multiplayer.on("connectionState", (state) => {
+  switch (state.status) {
+    case "connecting":   showStatus("Connecting…"); break;            // reaching the server, or the other players
+    case "alone":        showStatus("Waiting for players"); break;
+    case "connected":    showStatus(`${state.peers.length + 1} players`); break;
+    case "reconnecting": showStatus("Connection lost, reconnecting…"); break;
+    case "disconnected": showStatus("Disconnected"); break;           // see state.reason
+  }
+  if (state.signaling === "closed" && state.status === "connected") showHint("Nobody else can join this game any more");
+});
+await multiplayer.start(); // subscribe before, to get every step
+```
+
+The same object is returned by `getConnectionState()` at any time (also before `start()` and after `stop()`). The event is only emitted when something in it changed.
+
+| Field | Meaning |
+|-------|---------|
+| `status` | `"idle"` (before `start()`), `"connecting"` (signaling server not reached yet, roster not received yet, or other players are in the room and none is reachable yet), `"alone"` (in the room, nobody else), `"connected"` (at least one other player reachable), `"reconnecting"` (signaling lost, being reached again), `"disconnected"` (signaling lost for good and nobody reachable), `"closed"` (after `stop()`) |
+| `signaling` | Link to the signaling server: `"idle"`, `"connecting"`, `"open"`, `"reconnecting"`, `"closed"` |
+| `peers` | Players reachable right now (same as `getPeerIds()`) |
+| `relayed` | Those of `peers` reached through a common peer (`relay` option) |
+| `pending` | Players the roster lists who are not reachable yet |
+| `reason` | Last error code of the signaling layer, until the link is established again: `"signaling_unreachable"`, `"duplicate_id"`, or a code sent by the server (e.g. `"auth_required"`) |
+
+**When the signaling server is lost.** The players already connected do not need it: their links are peer-to-peer.
+
+- Without `reconnect` (the default): the connected players **stay connected** and the game goes on, but nobody can join any more and nothing brings the link back. Before `v0.6.0` the application was told nothing; it now gets `signaling: "closed"`, with `status` still `"connected"` while a player is reachable, then `"disconnected"`.
+- With `reconnect: true`: `status` is `"reconnecting"` while the attempts go on (the peers are dropped and joined again once back in the room, as before), then `"connecting"` and `"connected"` again.
+
+A custom signaling adapter can feed the `signaling` field by implementing the optional `onStateChange(cb)` method of `SignalingAdapter` (`WebSocketSignaling` does). Without it, the link is taken as open once `register()` has resolved, and `setReconnectCallbacks`, when the adapter has it, gives `"reconnecting"` / `"open"`.
+
 ### Room and connection introspection
 
+- `getConnectionState()`: the whole picture in one object (see above).
 - `getRoster()`: players in the room according to the signaling server (last roster received).
-- `getPeerIds()`: players the local player is directly connected to.
-- `getPeerConnectionStatus(peerId)`: `"connected"`, `"connecting"` or `"none"`.
+- `getPeerIds()`: players reachable right now (connected directly or, with the `relay` option, through a common peer).
+- `getPeerConnectionStatus(peerId)`: `"connected"`, `"relayed"`, `"connecting"` or `"none"`.
 - `getHostId()`: current host.
 
 Comparing the two lists tells "alone in the room" from "others are here but not connected yet". A newcomer refused by a full room gets no `maxCapacityReached` when nobody offers to it; it can detect the situation itself:

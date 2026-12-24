@@ -18,3 +18,8 @@ export const TRANSFER_MAX_SIZE_BYTES = 67_108_864;
 export const TRANSFER_OFFER_TIMEOUT_MS = 30_000;
 export const TRANSFER_KEEP_PARTIAL_MS = 300_000;
 export const STATE_HANDOVER_TIMEOUT_MS = 2000;
+export const RELAY_DELAY_MS = 3000;
+/** How long messages still arriving through a relay are accepted once the direct connection is up. */
+export const RELAY_HANDOVER_GRACE_MS = 5000;
+/** Upper bound for the number of players a peer may announce it relays for. */
+export const RELAY_MAX_LINKS = 256;

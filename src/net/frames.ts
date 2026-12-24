@@ -20,6 +20,20 @@ export const FRAME_TRANSFER_CHUNK = 3;
 /** Transfer control message: [UTF-8 JSON] */
 export const FRAME_TRANSFER_CONTROL = 4;
 
+/**
+ * Message for a player the sender has no direct connection to, handed to a common peer:
+ * [targetLen u16][target utf8][flags u8][message]. The common peer passes it on as a
+ * FRAME_RELAY_DELIVER, once: a relayed message is never relayed again.
+ */
+export const FRAME_RELAY_SEND = 5;
+/** Message passed on by a common peer: [sourceLen u16][source utf8][flags u8][message] */
+export const FRAME_RELAY_DELIVER = 6;
+/** Players the sender is directly connected to and relays for: [UTF-8 JSON array of ids] */
+export const FRAME_RELAY_LINKS = 7;
+
+/** Relay flag: the carried message is a text (JSON string) message, not a binary one. */
+export const RELAY_FLAG_TEXT = 1;
+
 /** Fragment flag: the reassembled message is a text (JSON string) message, not a binary one. */
 export const FRAGMENT_FLAG_TEXT = 1;
 
@@ -136,6 +150,49 @@ export function encodeTransferControl(message: unknown): Uint8Array {
 export function decodeTransferControl(bytes: Uint8Array): unknown {
   try {
     return JSON.parse(decoder.decode(bytes.subarray(2)));
+  } catch {
+    return null;
+  }
+}
+
+/** Bytes a relay frame adds around the message it carries, for a given player id. */
+export function relayOverheadBytes(peerId: string): number {
+  return 2 + 2 + encoder.encode(peerId).byteLength + 1;
+}
+
+/** `peerId` is the target of a FRAME_RELAY_SEND, the source of a FRAME_RELAY_DELIVER. */
+export function encodeRelayFrame(kind: typeof FRAME_RELAY_SEND | typeof FRAME_RELAY_DELIVER, peerId: string, message: string | Uint8Array): Uint8Array {
+  const id = encoder.encode(peerId);
+  if (id.byteLength === 0 || id.byteLength > 0xffff) throw new Error("Player id cannot be carried by a relay frame");
+  const isText = typeof message === "string";
+  const { out, view } = allocate(kind, 2 + id.byteLength + 1, isText ? encoder.encode(message) : message);
+  view.setUint16(2, id.byteLength);
+  out.set(id, 4);
+  view.setUint8(4 + id.byteLength, isText ? RELAY_FLAG_TEXT : 0);
+  return out;
+}
+
+export function decodeRelayFrame(bytes: Uint8Array): { peerId: string; isText: boolean; message: Uint8Array } | null {
+  if (bytes.byteLength < 5) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const idLength = view.getUint16(2);
+  const headerEnd = 4 + idLength + 1;
+  if (idLength === 0 || bytes.byteLength < headerEnd) return null;
+  return {
+    peerId: decoder.decode(bytes.subarray(4, 4 + idLength)),
+    isText: (view.getUint8(4 + idLength) & RELAY_FLAG_TEXT) !== 0,
+    message: bytes.subarray(headerEnd),
+  };
+}
+
+export function encodeRelayLinks(peerIds: string[]): Uint8Array {
+  return allocate(FRAME_RELAY_LINKS, 0, encoder.encode(JSON.stringify(peerIds))).out;
+}
+
+export function decodeRelayLinks(bytes: Uint8Array): string[] | null {
+  try {
+    const list: unknown = JSON.parse(decoder.decode(bytes.subarray(2)));
+    return Array.isArray(list) ? list.filter((id): id is string => typeof id === "string") : null;
   } catch {
     return null;
   }

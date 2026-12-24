@@ -4,9 +4,19 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-24
 
-Fixes found by a full review of the code. No API removed or renamed; the test suite of 0.5.0 passes unmodified against this version.
+Two new features, and the fixes found by a full review of the code. The relay is opt-in and the connection state is a new event: defaults and existing behaviour are unchanged, except for the fixes below. No API removed or renamed; the test suite of 0.5.0 passes unmodified against this version, and the public type declarations only gain members.
+
+### Added
+- **Connection state:** a `connectionState` event and `getConnectionState()` give the status of the connection to the room in one object: `status` (`"idle"`, `"connecting"`, `"alone"`, `"connected"`, `"reconnecting"`, `"disconnected"`, `"closed"`), `signaling` (link to the signaling server), `peers`, `relayed`, `pending` (players of the room not reachable yet) and `reason` (`"signaling_unreachable"`, `"duplicate_id"`, or a code sent by the server). A game no longer has to combine the roster, the peer list and the signaling callbacks to show "connecting…" or "reconnecting…". See "Connection state" in the README.
+- **The loss of the signaling server is reported, with or without reconnection.** Without `reconnect`, a signaling server that went away was noticed by nobody: the connected players kept playing (their links are peer-to-peer) but no one could join any more. The connection state now says `signaling: "closed"`. `WebSocketSignaling` gains `onStateChange(cb)`, and `SignalingAdapter` an optional method of the same name for custom adapters.
+- **Relay through a common peer** (`relay: { enabled: true }`, opt-in): two players who cannot establish a direct connection (strict NAT or firewall, no TURN server) are reached through a player connected to both, the host whenever it is one of them. A relayed player is a regular peer: `peerJoin` / `peerLeave`, host election, full state from the host, moves, deltas, payloads, binary messages, `sendReliable`, transfers and ping all work; `getPeerConnectionStatus()` returns `"relayed"`. The direct connection keeps being attempted and takes over without the player leaving and joining again. Voice is not relayed, a room of two has nobody to relay (TURN is still the answer there), and every player must enable the option. See "Relay through a common peer" in the README.
+
+### Compatibility
+- `PeerConnectionStatus` gains the value `"relayed"`, only ever returned with the `relay` option.
+- With the `relay` option, `getPeerIds()` and the host election include the relayed players. Without it, nothing is sent or interpreted differently; peers older than 0.6.0 ignore the relay frames and are neither relayed nor used as relays.
+- `NetMessageBase.ttl` ("relay budget") was never read and is now marked deprecated: relaying happens below the messages and is limited to one hop.
 
 ### Security
 - **Reference signaling server: room tokens were relayed to the other players.** The `register` envelope was forwarded as received, `roomToken` included, to every socket of the room: any player could read the token of the others (and, with `ENFORCE_SESSION_IDENTITY=1`, register under their identity). The server no longer passes `roomToken` on, in any envelope. Token signatures are now compared in constant time. **The deployed signaling server must be redeployed to get this.**
