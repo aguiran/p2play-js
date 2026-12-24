@@ -396,8 +396,8 @@ const multiplayer = new P2PGameLibrary({
 });
 ```
 
-- **When:** a player listed by the roster that has no direct connection after `relay.delayMs` (default 3000 ms) is reached through a relay, as long as a common peer exists. A player that is already talking to us through a relay is accepted at once.
-- **Who relays:** the common peer with the smallest id, that is the host whenever the host is connected to both; otherwise another common peer (e.g. when one of the two *is* the host). A message is passed on once, never from relay to relay.
+- **When:** a player listed by the roster that has no direct connection after `relay.delayMs` (default 3000 ms) is reached through a relay, as long as a common peer exists. A player that is already talking to us through a relay is accepted after half of that delay; what it sent meanwhile is kept and delivered then. Use the same `delayMs` for every player of the room.
+- **Who relays:** the common peer with the smallest id, that is the host whenever the host is connected to both; otherwise another common peer (e.g. when one of the two *is* the host). The relay in use is kept for as long as it works, even when a better one shows up, so that messages stay in order. A message is passed on once, never from relay to relay.
 - **For the application nothing changes:** a relayed player is a peer like the others. It gets `peerJoin` / `peerLeave`, appears in `getPeerIds()`, takes part in the host election (everyone elects the same host), receives the host's full state, and moves, inventories, deltas, payloads, binary messages, `sendReliable` and transfers reach it. `getPeerConnectionStatus(id)` returns `"relayed"` and the connection state lists it in `relayed`. Its `ping` is the round trip through the relay.
 - **The direct connection keeps being attempted** and takes over silently when it comes up (no `peerLeave` / `peerJoin`). Reliable messages keep their order across the switch: what a player sends directly waits for the end of what it had sent through the relay.
 - **Nothing is lost while waiting:** the reliable messages queued for a player whose direct connection was being established go through the relay once it is in place.
@@ -407,8 +407,8 @@ Limits to know:
 
 - **It needs a third player.** In a room of two there is nobody to relay: only a TURN server helps. The relay complements TURN, it does not replace it.
 - **Voice is not relayed** (media needs a direct connection): `voice.start()` towards a relayed player is rejected.
-- **The relaying player carries the traffic** of the pair (its bandwidth, and its memory while a large transfer is on its way) and adds its own latency. Transfers stay behind the game messages on both hops. When it leaves, the two players lose each other (`peerLeave`) until another common peer exists.
-- **Trust:** the receiver cannot check who really sent a relayed message; it trusts the relaying player, which is a member of the room. A relayed message is only accepted for a player of the roster we have no direct connection to, or whose direct connection is less than 5 seconds old (what was still on its way).
+- **The relaying player carries the traffic** of the pair (its bandwidth, and a bounded amount of its memory: it confirms what it has passed on, and the sender keeps the rest until then) and adds its own latency. Transfers stay behind the game messages on both hops. When it leaves, the two players lose each other (`peerLeave`) until another common peer exists.
+- **Trust:** the receiver cannot check who really sent a relayed message; it trusts the relaying player, which is a member of the room. A relayed message is only accepted for a player of the roster we have no direct connection to, from a peer that announced it is connected to that player, and only once the direct connection has had a fair chance to come up (half of `relay.delayMs`). After a direct connection that took that long, what was still on its way is accepted for 5 seconds. A player who connects directly without delay can therefore not be impersonated by a relay.
 - **All players must run `v0.6.0`+ with the option on.** A player without it is neither relayed nor used as a relay (older versions ignore the relay frames).
 
 ### Movement: interpolation, extrapolation and collisions (2D/3D)
@@ -552,15 +552,18 @@ const signaling = new WebSocketSignaling("playerA", "room-42", "ws://localhost:8
 
 #### Signaling security (dev vs prod)
 
-The reference WS server (`examples/server/ws-server.mjs`) supports optional security features via environment variables. **By default, all are off** so dev/demo behavior is unchanged.
+The reference WS server (`examples/server/ws-server.mjs`) supports optional security features via environment variables. **By default, the `=1` options are off** so dev/demo behavior is unchanged.
 
 | Option | Default | Effect when enabled |
 |--------|--------|----------------------|
-| `ENFORCE_SESSION_IDENTITY=1` | off | Server overwrites `from` with the session identity when relaying; clients cannot spoof another peer’s id. With token auth, identity can be taken from the JWT `sub` claim at register. |
+| `ENFORCE_SESSION_IDENTITY=1` | off | Server overwrites `from` with the session identity when relaying; clients cannot spoof another peer’s id, and nothing is relayed for a connection that never announced one. With token auth, identity can be taken from the JWT `sub` claim at register. |
 | `REQUIRE_ROOM_TOKEN=1` | off | Register requires a valid JWT; missing or invalid token is rejected. Requires `ROOM_TOKEN_SECRET` to be set (server exits otherwise). |
 | `STRICT_ENVELOPES=1` | off | Server validates message shape (required fields, allowed `kind`); invalid messages are rejected and the connection is closed. |
 | `REJECT_DUPLICATE_IDS=1` | off | A second live connection under a player id already in the room is closed after being told `duplicate_id`. Off: it is told, then still admitted as older servers did (clients from `v0.4.0` stand down by themselves; older clients behave as before). |
 | `DUPLICATE_PROBE_MS` | `2000` | How long the previous connection of a player id has to answer a ping before the new one takes over. |
+| `MAX_PAYLOAD_BYTES` | `262144` | Largest message accepted from a client; a larger one closes its connection. |
+
+**Always on:** `sys` (rosters, errors) and `roomToken` are removed from the messages passed on between clients, so that no client can speak in the name of the server; a connection has one identity per room, given when it enters that room. A custom signaling server should do the same.
 
 **Duplicate player ids.** When a register arrives under a player id that another socket of the room already carries, the server puts it on hold and pings that socket. If it answers, the id is in use: the newcomer gets `{ sys: 'error', roomId, code: 'duplicate_id' }`. If it does not answer within `DUPLICATE_PROBE_MS`, or closes meanwhile, it was a dying connection (page reload, lost network): it is dropped and the newcomer takes its place; the other players see that id leave the roster and come back, so they reconnect cleanly. A custom signaling server can implement the same rule and send the same error message.
 
@@ -786,7 +789,7 @@ This repo ships two tiny servers to run the demo locally:
 
 - `examples/server/http-server.cjs` (static HTTP)
   - Purpose: serve the demo UI (`/examples`) and the built library (`/dist`) locally.
-  - Port: `8080` (fixed, simple dev server).
+  - Port: `8080` by default (`PORT=...` to change it). Only reachable from this computer; `HOST=0.0.0.0` opens it to the network, e.g. to try the demo from a phone. Hidden files (`.git`, `.env`...) are never served.
   - Dev-only: your real app will be served by your own web server or bundler.
 
 How to run the demo locally

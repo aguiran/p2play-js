@@ -75,10 +75,13 @@ export class StateManager {
    * `undefined` removes the key, here and on the peers that receive the delta.
    */
   setPathsValues(changes: Array<{ path: string; value: unknown }>): void {
-    for (const change of changes) {
-      applyAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+    try {
+      for (const change of changes) {
+        applyAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+      }
+    } finally {
+      repairStateShape(this.state);
     }
-    repairStateShape(this.state);
   }
 
   applyFullState(msg: FullStateMessage) {

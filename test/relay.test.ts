@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { installFakeRTC, FakeDataChannel, FakeRTCPeerConnection } from './helpers/fakes';
 import { Room, Player, flush } from './helpers/mesh';
-import { encodeBinaryFrame, encodeRelayFrame, exactBuffer, frameKind, isFrame, FRAME_RELAY_DELIVER, RELAY_FLAG_HANDOVER } from '../src/net/frames';
+import { encodeBinaryFrame, encodeRelayFrame, exactBuffer, frameKind, isFrame, FRAME_RELAY_DELIVER, FRAME_RELAY_SEND, RELAY_FLAG_BULK, RELAY_FLAG_HANDOVER } from '../src/net/frames';
 import { ReliableSendQueue } from '../src/net/ReliableSendQueue';
-import { RELAY_HANDOVER_GRACE_MS } from '../src/defaults';
+import { RELAY_HANDOVER_GRACE_MS, RELAY_WINDOW_BYTES } from '../src/defaults';
 import type { ConnectionState, GameLibOptions } from '../src/types';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -254,10 +254,19 @@ describe('Relay through a common peer', () => {
     const payloadFrom = (source: string) => exactBuffer(encodeRelayFrame(FRAME_RELAY_DELIVER, source, JSON.stringify({ t: 'payload', from: source, ts: 1, payload: 'forged' })));
     const inject = (to: Player, via: string, data: ArrayBuffer) => (to.pm.getPeer(via)!.dcReliable as unknown as FakeDataChannel).onmessage?.({ data });
 
-    it('speak for a player we are directly connected to, once what was on its way has had time to arrive', async () => {
+    it('speak for a player who connected directly without delay, not even right after', async () => {
       const a = await room.join('A', RELAY);
       await room.join('B', RELAY);
       await room.join('C', RELAY);
+      const logA = record(a);
+      inject(a, 'C', payloadFrom('B'));
+      expect(logA.payloads).toEqual([]);
+    });
+
+    it('speak for a formerly relayed player, once what was on its way has had time to arrive', async () => {
+      const { a, b } = await brokenTriangle();
+      await relayed(a, b);
+      await connectDirectly(a, b);
       const logA = record(a);
       const now = performance.now();
       const clock = vi.spyOn(performance, 'now').mockReturnValue(now + RELAY_HANDOVER_GRACE_MS + 1);
@@ -267,6 +276,43 @@ describe('Relay through a common peer', () => {
         clock.mockRestore();
       }
       expect(logA.payloads).toEqual([]);
+    });
+
+    it('speak for a player who is arriving, before the direct connection had a chance', async () => {
+      const slow = { relay: { enabled: true, delayMs: 60_000 } };
+      const { a, b } = await brokenTriangle({ a: slow, b: slow, c: slow });
+      const logA = record(a);
+      inject(a, 'C', payloadFrom('B'));
+      expect(logA).toEqual({ joins: [], leaves: [], hosts: [], payloads: [] });
+      expect(a.game.getPeerConnectionStatus('B')).toBe('connecting');
+      // The direct connection comes up: what C pretended is forgotten
+      await connectDirectly(a, b);
+      expect(logA.joins).toEqual(['B']);
+      expect(logA.payloads).toEqual([]);
+    });
+
+    it('speak for a player it did not say it is connected to', async () => {
+      const { a, b } = await brokenTriangle();
+      await relayed(a, b);
+      const d = await room.join('D', {}); // directly connected, without the option: relays for nobody
+      const logA = record(a);
+      inject(a, d.id, payloadFrom('B'));
+      expect(logA.payloads).toEqual([]);
+    });
+
+    it('be made to hold an unlimited amount of messages for a slow player', async () => {
+      const small = { ...RELAY, flowControl: { maxReassembledBytes: 2_000_000 } };
+      const { a, b, c } = await brokenTriangle({ a: small, b: small, c: small });
+      await relayed(a, b);
+      // C's channel to B does not drain any more
+      const slow = c.pm.getPeer('B')!.dcReliable as unknown as FakeDataChannel;
+      slow.bufferedAmount = 50_000_000;
+      const toC = a.pm.getPeer('C')!.dcReliable as unknown as FakeDataChannel;
+      const text = JSON.stringify({ t: 'payload', from: 'A', ts: 1, payload: 'x'.repeat(50_000) });
+      const frame = exactBuffer(encodeRelayFrame(FRAME_RELAY_SEND, 'B', text));
+      for (let i = 0; i < 200; i++) toC.send(frame); // 10 MB, without waiting for any confirmation
+      expect(c.pm.getReliableBacklog('B') - slow.bufferedAmount).toBeLessThanOrEqual(2_000_000);
+      expect(c.pm.getReliableBacklog('B') - slow.bufferedAmount).toBeGreaterThan(1_000_000);
     });
 
     it('speak for a player who is not in the room, or for ourselves', async () => {
@@ -302,16 +348,20 @@ describe('Relay through a common peer', () => {
     });
   });
 
-  it('a player heard through a relay is joined at once, without waiting for the delay', async () => {
-    const slow = { relay: { enabled: true, delayMs: 60_000 } };
+  it('a player heard through a relay is joined after half of the delay, and nothing it sent meanwhile is lost', async () => {
+    const slow = { relay: { enabled: true, delayMs: 800 } };
     const { a, b } = await brokenTriangle({ a: RELAY, b: slow, c: RELAY });
     const logB = record(b);
     await wait(PAST_DELAY_MS);
     expect(a.game.getPeerIds().sort()).toEqual(['B', 'C']);
-    // B would have waited a minute; A's first message through the relay (the host's state) settled it
-    expect(logB.joins).toEqual(['A']);
-    expect(b.game.getPeerConnectionStatus('A')).toBe('relayed');
     a.game.sendPayload('A', 'B', 'hi');
+    // B leaves the direct connection a fair chance first
+    expect(logB.joins).toEqual([]);
+    expect(logB.payloads).toEqual([]);
+    const start = Date.now();
+    await relayed(a, b);
+    expect(Date.now() - start).toBeLessThan(400);
+    expect(logB.joins).toEqual(['A']);
     expect(logB.payloads).toEqual([{ from: 'A', payload: 'hi', channel: undefined }]);
   });
 
@@ -392,12 +442,19 @@ describe('Relay through a common peer', () => {
       expect(texts(logB)).toEqual(['said while B was connecting', big]);
     });
 
-    it('a message still on its way through the relay is accepted right after the direct connection, even from a player we never had as relayed', async () => {
-      const a = await room.join('A', RELAY);
-      await room.join('B', RELAY);
-      await room.join('C', RELAY);
+    it('a message still on its way through the relay is accepted right after a direct connection that took long, even from a player we never had as relayed', async () => {
+      const slow = { relay: { enabled: true, delayMs: 60_000 } };
+      const { a, b } = await brokenTriangle({ a: slow, b: slow, c: slow });
       const logA = record(a);
-      inject(a, 'C', relayedFrom('B', 'sent through the relay just before'));
+      const real = performance.now.bind(performance);
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => real() + 45_000);
+      try {
+        await connectDirectly(a, b);
+        inject(a, 'C', relayedFrom('B', 'sent through the relay just before'));
+      } finally {
+        clock.mockRestore();
+      }
+      expect(logA.joins).toEqual(['B']);
       expect(texts(logA)).toEqual(['sent through the relay just before']);
       expect(a.game.getPeerConnectionStatus('B')).toBe('connected');
     });
@@ -423,6 +480,109 @@ describe('Relay through a common peer', () => {
       // From then on the direct connection delivers at once
       direct.onmessage?.({ data: payload('B', 'direct again') });
       expect(texts(logA).at(-1)).toBe('direct again');
+    });
+
+    it('waits for the end of the relayed stream even when nothing of it has arrived yet', async () => {
+      const { a, b } = await brokenTriangle();
+      await relayed(a, b);
+      await flush();
+      const logA = record(a);
+      const entry = (a.pm as unknown as { relayed: Map<string, { heardVia?: string }> }).relayed.get('B')!;
+      entry.heardVia = undefined; // as if the relay had been slow from the start
+      const link = a.pm.getPeer('B')!.rtc as unknown as FakeRTCPeerConnection;
+      link.connectionState = 'connected';
+      link.onconnectionstatechange?.();
+      (a.pm.getPeer('B')!.dcReliable as unknown as FakeDataChannel).onmessage?.({ data: payload('B', 'direct, sent last') });
+      expect(texts(logA)).toEqual([]);
+      inject(a, 'C', relayedFrom('B', 'sent first'));
+      inject(a, 'C', endOfStream('B'));
+      expect(texts(logA)).toEqual(['sent first', 'direct, sent last']);
+    });
+
+    it('a transfer trailing behind the end of the relayed stream does not make it wait again', async () => {
+      const { a, b } = await brokenTriangle();
+      await relayed(a, b);
+      const logA = record(a);
+      b.game.sendPayload('B', 'A', 'through the relay');
+      // B is connected directly first: its mark, then the rest of a transfer (other lane), reach A
+      inject(a, 'C', endOfStream('B'));
+      inject(a, 'C', exactBuffer(encodeRelayFrame(FRAME_RELAY_DELIVER, 'B', encodeBinaryFrame('file', new Uint8Array([1])), RELAY_FLAG_BULK)));
+      const link = a.pm.getPeer('B')!.rtc as unknown as FakeRTCPeerConnection;
+      link.connectionState = 'connected';
+      link.onconnectionstatechange?.();
+      (a.pm.getPeer('B')!.dcReliable as unknown as FakeDataChannel).onmessage?.({ data: payload('B', 'direct') });
+      expect(texts(logA)).toEqual(['through the relay', 'direct']);
+    });
+
+    it('the relay in use is kept when a better one shows up, and replaced when it leaves', async () => {
+      rtc.connectOnSetLocalDescription = false;
+      const a = await room.join('A', RELAY);
+      const b = await room.join('B', RELAY);
+      rtc.connectOnSetLocalDescription = true;
+      const m = await room.join('M', RELAY);
+      await relayed(a, b);
+      const logA = record(a);
+      const logB = record(b);
+      const via = () => (a.pm as unknown as { relayed: Map<string, { via: string }> }).relayed.get('B')?.via;
+      expect(via()).toBe('M');
+      await room.join('C', RELAY); // smaller id than M, connected to both
+      await wait(PAST_DELAY_MS);
+      expect(via()).toBe('M');
+      a.game.sendPayload('A', 'B', 'through M');
+      await room.leave(m);
+      expect(via()).toBe('C');
+      a.game.sendPayload('A', 'B', 'through C');
+      await flush();
+      expect(texts(logB)).toEqual(['through M', 'through C']);
+      // B stayed reachable all along
+      expect(logA.leaves).toEqual(['M']);
+      expect(logB.leaves).toEqual(['M']);
+    });
+
+    describe('a relay that passes messages on slowly', () => {
+      const part = 'x'.repeat(200_000);
+      const count = 12; // more than twice the window
+
+      async function slowRelay() {
+        const { a, b, c } = await brokenTriangle();
+        await relayed(a, b);
+        const logB = record(b);
+        const slow = c.pm.getPeer('B')!.dcReliable as unknown as FakeDataChannel;
+        slow.bufferedAmount = 50_000_000;
+        const sends = Array.from({ length: count }, (_, i) => a.game.sendReliable('B', `${i}:${part}`));
+        const settled = Promise.allSettled(sends);
+        await flush();
+        const order = () => logB.payloads.map((p) => Number(String(p.payload).split(':')[0]));
+        return { a, b, c, slow, settled, order };
+      }
+
+      it('is not flooded: the rest waits at the sender, then leaves in order', async () => {
+        const { a, c, slow, settled, order } = await slowRelay();
+        expect(c.pm.getReliableBacklog('B') - slow.bufferedAmount).toBeLessThanOrEqual(RELAY_WINDOW_BYTES);
+        expect(a.pm.getReliableBacklog('B')).toBeGreaterThan(RELAY_WINDOW_BYTES);
+        expect(order()).toEqual([]);
+        slow.bufferedAmount = 0;
+        expect((await settled).every((r) => r.status === 'fulfilled')).toBe(true);
+        await wait(150);
+        expect(order()).toEqual(Array.from({ length: count }, (_, i) => i));
+        expect(a.pm.getReliableBacklog('B')).toBe(0);
+      });
+
+      it('what still waits goes directly once the direct connection is up, after the rest', async () => {
+        const { a, b, slow, settled, order } = await slowRelay();
+        await connectDirectly(a, b);
+        slow.bufferedAmount = 0;
+        expect((await settled).every((r) => r.status === 'fulfilled')).toBe(true);
+        await wait(150);
+        expect(order()).toEqual(Array.from({ length: count }, (_, i) => i));
+      });
+
+      it('what still waits fails when the relayed player leaves', async () => {
+        const { b, settled } = await slowRelay();
+        await room.leave(b);
+        const results = await settled;
+        expect(results.some((r) => r.status === 'rejected')).toBe(true);
+      });
     });
 
     it('does not wait for the end of the relayed stream when the relay is gone', async () => {
@@ -461,6 +621,7 @@ describe('Relay through a common peer', () => {
     it('the relay passes a transfer on in the bulk lane, and game messages in the normal one', async () => {
       const { a, b } = await brokenTriangle();
       await relayed(a, b);
+      await flush(); // the host's state, sent when B joined
       const enqueue = vi.spyOn(ReliableSendQueue.prototype, 'enqueue');
       try {
         await a.pm.sendQueued('B', encodeBinaryFrame('file', new Uint8Array([1, 2, 3])), 'bulk');

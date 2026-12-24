@@ -53,11 +53,15 @@ export class ConflictResolver {
   }
 
   applyDelta(current: GlobalGameState, delta: StateDelta) {
-    for (const change of delta.changes) {
-      applyAtPath(current as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+    try {
+      for (const change of delta.changes) {
+        applyAtPath(current as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+      }
+      if (Number.isFinite(delta.tick)) current.tick = Math.max(current.tick, delta.tick);
+    } finally {
+      // Whatever a change did, the state must stay usable by everything that comes next
+      repairStateShape(current);
     }
-    if (Number.isFinite(delta.tick)) current.tick = Math.max(current.tick, delta.tick);
-    repairStateShape(current);
   }
 }
 
