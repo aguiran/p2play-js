@@ -2,7 +2,10 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 
-const port = 8080;
+const port = Number(process.env.PORT) || 8080;
+// Development server for the examples: only this computer, unless asked otherwise
+// (HOST=0.0.0.0 to try the examples from another device of the network)
+const host = process.env.HOST || '127.0.0.1';
 
 // Serve from the project root (../../ from examples/server)
 const baseDir = path.resolve(__dirname, '../../');
@@ -30,9 +33,16 @@ const server = http.createServer((req, res) => {
     // Prevent path traversal
     const root = baseDir;
     const resolved = path.resolve(pathname);
-    if (!resolved.startsWith(root)) {
+    // With the separator: "<root>-other/file" also starts with "<root>"
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
       res.writeHead(400);
       return res.end('Bad request');
+    }
+
+    // Hidden files and folders (.git, .env...) sit next to the examples: never served
+    if (path.relative(root, resolved).split(path.sep).some((segment) => segment.startsWith('.'))) {
+      res.writeHead(404);
+      return res.end('Not found');
     }
 
     // Resolve extensionless ESM to .js or .mjs BEFORE stat
@@ -79,8 +89,8 @@ const server = http.createServer((req, res) => {
   }
 });
 
-server.listen(port, () => {
-  console.log(`Static server (examples/dist) listening at http://localhost:${port}`);
+server.listen(port, host, () => {
+  console.log(`Static server (examples/dist) listening at http://${host === '127.0.0.1' ? 'localhost' : host}:${port}`);
   console.log(`Serving from: ${baseDir}`);
 });
 

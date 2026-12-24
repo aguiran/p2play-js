@@ -46,7 +46,7 @@ export class VoiceManager {
     this.peers = peers;
     this.peers.setMediaNegotiationHooks({
       onRemoteOfferApplied: (peerId, rtc) => this.handleRemoteOfferApplied(peerId, rtc),
-      onNegotiationSettled: (peerId) => this.handleNegotiationSettled(peerId),
+      onNegotiationSettled: (peerId, another) => this.handleNegotiationSettled(peerId, another),
       onTrack: (peerId, ev) => this.handleTrack(peerId, ev),
     });
     bus.on("peerLeave", (peerId: PlayerId) => this.handlePeerGone(peerId));
@@ -217,9 +217,13 @@ export class VoiceManager {
   }
 
   /** Both sides, once signaling is back to "stable". */
-  private handleNegotiationSettled(peerId: PlayerId): void {
+  private handleNegotiationSettled(peerId: PlayerId, another = false): void {
     if (this.disposed) return;
     const link = this.links.get(peerId);
+    // Our start() was requested while this negotiation was already under way (a stop() just
+    // before, or an offer of the remote that won a glare): it is only carried by the next one,
+    // which is about to begin. Judging it now would reject a start() that then succeeds.
+    if (link?.pendingStart && another) return;
     if (link) {
       const dir = link.transceiver.currentDirection;
       const pending = link.pendingStart;

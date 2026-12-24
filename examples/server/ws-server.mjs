@@ -1,14 +1,21 @@
 import { WebSocketServer } from 'ws';
-import { createHmac } from 'crypto';
+import { createHmac, timingSafeEqual } from 'crypto';
 
 /**
  * Reference WebSocket signaling server (rooms, roster, targeted relay).
  *
  * Optional security (env, all off by default):
- * - ENFORCE_SESSION_IDENTITY=1: overwrite msg.from with session identity when relaying.
+ * - ENFORCE_SESSION_IDENTITY=1: overwrite msg.from with session identity when relaying. Messages of
+ *   a socket that has none in that room (it never announced itself) are not relayed.
  * - REQUIRE_ROOM_TOKEN=1: require valid JWT at register (ROOM_TOKEN_SECRET must be set).
  *   If the JWT contains a roomId claim, it must match the message's roomId or the register is rejected.
  * - STRICT_ENVELOPES=1: reject invalid message shape.
+ *
+ * Always on:
+ * - A message larger than MAX_PAYLOAD_BYTES (default 262144) closes the connection that sent it.
+ * - `sys` (roster, errors) is what the server says: it is removed from what clients send, as is
+ *   `roomToken`.
+ * - A socket has one identity per room, given when it enters that room.
  *
  * Duplicate player ids (always checked):
  * - A register under a player id that another socket of the room already carries is put on hold
@@ -34,18 +41,20 @@ const requireRoomToken = process.env.REQUIRE_ROOM_TOKEN === '1';
 const roomTokenSecret = process.env.ROOM_TOKEN_SECRET || '';
 const rejectDuplicateIds = process.env.REJECT_DUPLICATE_IDS === '1';
 const duplicateProbeMs = Number(process.env.DUPLICATE_PROBE_MS) > 0 ? Number(process.env.DUPLICATE_PROBE_MS) : 2000;
+// Session descriptions take a few kilobytes: the 100 MiB that `ws` allows by default would only serve abuse
+const maxPayload = Number(process.env.MAX_PAYLOAD_BYTES) > 0 ? Number(process.env.MAX_PAYLOAD_BYTES) : 262144;
 const ALLOWED_KINDS = ['register', 'desc', 'ice'];
-const wss = new WebSocketServer({ port });
+const wss = new WebSocketServer({ port, maxPayload });
 
 if (requireRoomToken && !roomTokenSecret) {
   console.error('REQUIRE_ROOM_TOKEN=1 requires ROOM_TOKEN_SECRET to be set. Exiting.');
   process.exit(1);
 }
 
-// Map roomId -> { sockets: Set(ws), roster: Set<string> }
+// Map roomId -> { id: roomId, sockets: Set(ws), roster: Set<string> }
 const rooms = new Map();
 // Track per-connection metadata
-const wsInfo = new WeakMap(); // ws -> { id: number, rooms: Set<string>, pending: Set<string>, playerId?: string }
+const wsInfo = new WeakMap(); // ws -> { id: number, rooms: Map<roomId, playerId | undefined>, pending: Set<string> }
 let clientCounter = 0;
 
 /** The room is named when it is known, so that clients can tell which of their rooms the error is about. */
@@ -73,7 +82,7 @@ function validateEnvelope(msg, isRegister) {
 
 function getRoom(roomId) {
   let room = rooms.get(roomId);
-  if (!room) rooms.set(roomId, (room = { sockets: new Set(), roster: new Set() }));
+  if (!room) rooms.set(roomId, (room = { id: roomId, sockets: new Set(), roster: new Set() }));
   return room;
 }
 
@@ -82,10 +91,7 @@ function getRoom(roomId) {
  * (same player in two tabs, or a reconnection that registered before the old socket closed).
  */
 function isPlayerStillConnected(room, playerId) {
-  for (const peer of room.sockets) {
-    if (wsInfo.get(peer)?.playerId === playerId) return true;
-  }
-  return false;
+  return socketsOfPlayer(room, playerId).length > 0;
 }
 
 function broadcastRoster(roomId, room) {
@@ -98,8 +104,8 @@ function admit(ws, roomId, playerId, listed) {
   const room = getRoom(roomId);
   const info = wsInfo.get(ws);
   room.sockets.add(ws);
-  info.rooms.add(roomId);
-  if (playerId) info.playerId = playerId;
+  // One identity per room: entering another room under another id changes nothing here
+  info.rooms.set(roomId, playerId);
   if (listed && playerId) {
     room.roster.add(playerId);
     broadcastRoster(roomId, room);
@@ -115,13 +121,13 @@ function detach(ws) {
   if (!info) return;
   const joined = [...info.rooms];
   info.rooms.clear();
-  for (const rid of joined) {
+  for (const [rid, playerId] of joined) {
     const room = rooms.get(rid);
     if (!room) continue;
     room.sockets.delete(ws);
     // The roster lists player ids, not sockets: keep the id while another socket still carries it,
     // otherwise that player would be missing from every later roster although still connected.
-    if (info.playerId && !isPlayerStillConnected(room, info.playerId)) room.roster.delete(info.playerId);
+    if (playerId && !isPlayerStillConnected(room, playerId)) room.roster.delete(playerId);
     if (room.sockets.size === 0) {
       rooms.delete(rid);
       console.log(`[rooms] '${rid}' is now empty and removed`);
@@ -131,9 +137,14 @@ function detach(ws) {
   }
 }
 
+/** Player id a socket carries in a room, if any. */
+function identityIn(room, ws) {
+  return wsInfo.get(ws)?.rooms.get(room.id);
+}
+
 /** Sockets of the room registered under this player id, other than `except`. */
 function socketsOfPlayer(room, playerId, except) {
-  return [...room.sockets].filter((peer) => peer !== except && wsInfo.get(peer)?.playerId === playerId);
+  return [...room.sockets].filter((peer) => peer !== except && identityIn(room, peer) === playerId);
 }
 
 /**
@@ -185,8 +196,10 @@ function verifyRoomToken(token, secret) {
     const [headerB64, payloadB64, sigB64] = parts;
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString());
     const toSign = `${headerB64}.${payloadB64}`;
-    const expectedSig = createHmac('sha256', secret).update(toSign).digest('base64url');
-    if (expectedSig !== sigB64) return null;
+    const expectedSig = Buffer.from(createHmac('sha256', secret).update(toSign).digest('base64url'));
+    const givenSig = Buffer.from(sigB64);
+    // Constant-time comparison: how long a wrong signature takes to be refused must say nothing about it
+    if (givenSig.length !== expectedSig.length || !timingSafeEqual(givenSig, expectedSig)) return null;
     if (payload.exp != null && Date.now() >= payload.exp * 1000) return null;
     return payload;
   } catch {
@@ -196,7 +209,10 @@ function verifyRoomToken(token, secret) {
 
 wss.on('connection', (ws, req) => {
   const id = ++clientCounter;
-  wsInfo.set(ws, { id, rooms: new Set(), pending: new Set() });
+  wsInfo.set(ws, { id, rooms: new Map(), pending: new Set() });
+  // Too large or malformed frames: `ws` closes that connection. Without a listener, the error
+  // would stop the whole server.
+  ws.on('error', (error) => console.warn(`[conn#${id}] ${error.message}`));
   console.log(`[conn#${id}] open from ${req?.socket?.remoteAddress || 'unknown'}`);
 
   ws.on('message', (data) => {
@@ -220,13 +236,16 @@ wss.on('connection', (ws, req) => {
       console.warn(`[conn#${id}] message ignored: missing roomId`);
       return;
     }
-    if (!roomId) return;
+    // An object would make a room nobody else can enter, and may not even be printable
+    if (typeof roomId !== 'string' && typeof roomId !== 'number') return;
     const info = wsInfo.get(ws);
     // Registration on hold (duplicate id check in progress): nothing to relay yet
     if (info.pending.has(roomId)) return;
-    let room = getRoom(roomId);
-    if (!room.sockets.has(ws)) {
-      let playerId = announce && from ? from : undefined;
+    // The room is only created once the socket is admitted: a refused register leaves nothing behind
+    let room = rooms.get(roomId);
+    if (!room || !room.sockets.has(ws)) {
+      const claimedId = typeof from === 'string' && from ? from : undefined;
+      let playerId = announce ? claimedId : undefined;
       let listed = !!playerId;
       if (requireRoomToken) {
         const token = msg.roomToken;
@@ -243,10 +262,10 @@ wss.on('connection', (ws, req) => {
           sendErrorAndClose(ws, 'auth_required', roomId);
           return;
         }
-        playerId = (enforceSessionIdentity && typeof payload.sub === 'string' && payload.sub) ? payload.sub : from;
+        playerId = (enforceSessionIdentity && typeof payload.sub === 'string' && payload.sub) ? payload.sub : playerId;
         listed = !!(announce && playerId);
       }
-      const holders = listed ? socketsOfPlayer(room, playerId, ws) : [];
+      const holders = listed && room ? socketsOfPlayer(room, playerId, ws) : [];
       if (holders.length > 0) {
         // The id is already carried by another socket: find out whether that one is alive
         // before letting this one in (see "Duplicate player ids" at the top of this file).
@@ -289,15 +308,19 @@ function relay(ws, room, msg) {
   const { roomId, kind, from, to } = msg;
   const payloadSize = Buffer.byteLength(JSON.stringify(msg));
   let delivered = 0;
-  const senderPlayerId = enforceSessionIdentity ? wsInfo.get(ws)?.playerId : undefined;
+  const senderPlayerId = enforceSessionIdentity ? identityIn(room, ws) : undefined;
+  // Nobody vouches for the `from` of a socket that never announced itself: not relayed
+  if (enforceSessionIdentity && senderPlayerId == null) return;
   const relayMsg = (targetMsg) => {
-    const out = senderPlayerId != null ? { ...targetMsg, from: senderPlayerId } : targetMsg;
+    // The room token is the sender's credential, meant for this server only: never pass it on.
+    // `sys` marks what this server itself says (roster, errors): no client may say it in its name.
+    const { roomToken: _roomToken, sys: _sys, ...out } = targetMsg;
+    if (senderPlayerId != null) out.from = senderPlayerId;
     return JSON.stringify(out);
   };
   if (to) {
     for (const peer of room.sockets) {
-      const info = wsInfo.get(peer);
-      if (peer !== ws && info?.playerId === to && peer.readyState === ws.OPEN) {
+      if (peer !== ws && identityIn(room, peer) === to && peer.readyState === ws.OPEN) {
         peer.send(relayMsg(msg));
         delivered++;
       }
@@ -311,7 +334,7 @@ function relay(ws, room, msg) {
     }
   }
   if (debugLogs) {
-    console.log(`[room:${roomId}] kind=${kind || 'data'} from=${from} to=${to || 'all'} delivered=${delivered} size=${payloadSize}B`);
+    console.log(`[room:${roomId}] kind=${JSON.stringify(kind)} from=${JSON.stringify(from)} to=${JSON.stringify(to || 'all')} delivered=${delivered} size=${payloadSize}B`);
   }
 }
 

@@ -1,4 +1,4 @@
-import { PlayerId } from "../types.js";
+import { PlayerId, SignalingStatus } from "../types.js";
 import { RECONNECT_BASE_MS, RECONNECT_MAX_MS } from "../defaults.js";
 import { SignalingAdapter } from "./PeerManager.js";
 
@@ -51,6 +51,9 @@ export class WebSocketSignaling implements SignalingAdapter {
   private readonly onError: ((code: string) => void) | undefined;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private stateHandlers: Array<(state: SignalingStatus, reason?: string) => void> = [];
+  private linkState: SignalingStatus = "connecting";
+  private linkReason: string | undefined;
 
   constructor(
     public localId: PlayerId,
@@ -80,6 +83,7 @@ export class WebSocketSignaling implements SignalingAdapter {
     const socket = (this.ws = new WebSocket(serverUrl));
     socket.addEventListener("open", () => {
       this.everOpened = true;
+      this.setLinkState("open");
       this.resolveOpen();
     });
     this.ensureWired();
@@ -94,6 +98,26 @@ export class WebSocketSignaling implements SignalingAdapter {
 
   get isReconnecting(): boolean {
     return this.reconnectTimeoutId !== undefined;
+  }
+
+  /**
+   * Follow the link to the signaling server: "connecting" (not reached yet), "open",
+   * "reconnecting" (lost, attempts under way) or "closed" (lost for good, or `close()` called).
+   * `reason` is the error code that explains the state, if any. The callback is called at once
+   * with the current state, then on every change.
+   */
+  onStateChange(cb: (state: SignalingStatus, reason?: string) => void): void {
+    this.stateHandlers.push(cb);
+    cb(this.linkState, this.linkReason);
+  }
+
+  private setLinkState(state: SignalingStatus, reason?: string): void {
+    if (state === this.linkState && reason === this.linkReason) return;
+    this.linkState = state;
+    this.linkReason = reason;
+    for (const handler of [...this.stateHandlers]) {
+      try { handler(state, reason); } catch {}
+    }
   }
 
   private resetOpenPromise(): void {
@@ -115,11 +139,18 @@ export class WebSocketSignaling implements SignalingAdapter {
       // The server was never reached (refused, DNS failure, wrong URL...): say so instead of
       // leaving register() pending forever. A failure fires both "error" and "close": notify once.
       this.unreachableNotified = true;
+      this.setLinkState(this.reconnect ? "connecting" : "closed", SIGNALING_UNREACHABLE);
       this.onError?.(SIGNALING_UNREACHABLE);
       // With reconnection enabled the attempts go on and register() resolves once one succeeds.
       if (!this.reconnect) this.rejectOpen(new Error(`Signaling server unreachable: ${this.serverUrl}`));
     }
-    if (!this.reconnect) return;
+    if (!this.reconnect) {
+      // Nothing will bring the link back: say so, the peers already connected stay connected.
+      // What the server refused just before closing (e.g. "auth_required") stays the reason.
+      if (this.linkState !== "closed") this.setLinkState("closed", this.linkReason);
+      return;
+    }
+    if (this.everOpened) this.setLinkState("reconnecting", this.linkReason);
     // A socket failure typically fires both "error" and "close"; only notify the
     // consumer once per disconnect. The flag is cleared on a successful reconnect.
     if (!this.disconnectNotified) {
@@ -165,6 +196,7 @@ export class WebSocketSignaling implements SignalingAdapter {
       this.disconnectNotified = false;
       this._wired = false;
       this.ensureWired();
+      this.setLinkState("open");
       if (firstOpen) {
         // First successful connection: nothing to re-register, pending calls send for themselves
         this.resolveOpen();
@@ -173,6 +205,8 @@ export class WebSocketSignaling implements SignalingAdapter {
       }
       this.register().then(() => {
         if (!this.closedIntentionally) this.onReconnectCb?.();
+      }).catch(() => {
+        // The socket closed again before the registration left: its "close" schedules the next attempt
       });
       this.resolveOpen();
     });
@@ -195,7 +229,7 @@ export class WebSocketSignaling implements SignalingAdapter {
         }
         if (msg.roomId !== this.roomId) return;
         if (msg.sys === "roster") {
-          const roster = Array.isArray(msg.roster) ? (msg.roster as PlayerId[]) : [];
+          const roster = Array.isArray(msg.roster) ? (msg.roster as unknown[]).filter((id): id is PlayerId => typeof id === "string") : [];
           this.rosterHandlers.forEach((h) => h(roster));
           return;
         }
@@ -215,10 +249,13 @@ export class WebSocketSignaling implements SignalingAdapter {
       // Another live connection holds this player id: taking part anyway would make the other
       // peers flip between the two. Tell the application, then stand down for good.
       const onError = this.onError;
+      this.setLinkState("closed", code);
       this.close();
       onError?.(code);
       return;
     }
+    // The socket stays open, but the server refused something (e.g. the registration)
+    this.setLinkState(this.linkState, code);
     this.onError?.(code);
   }
 
@@ -285,6 +322,8 @@ export class WebSocketSignaling implements SignalingAdapter {
     this.descHandlers.length = 0;
     this.iceHandlers.length = 0;
     this.rosterHandlers.length = 0;
+    if (this.linkState !== "closed") this.setLinkState("closed");
+    this.stateHandlers.length = 0;
     this.ws.close();
   }
 }

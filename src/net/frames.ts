@@ -20,6 +20,34 @@ export const FRAME_TRANSFER_CHUNK = 3;
 /** Transfer control message: [UTF-8 JSON] */
 export const FRAME_TRANSFER_CONTROL = 4;
 
+/**
+ * Message for a player the sender has no direct connection to, handed to a common peer:
+ * [targetLen u16][target utf8][flags u8][message]. The common peer passes it on as a
+ * FRAME_RELAY_DELIVER, once: a relayed message is never relayed again.
+ */
+export const FRAME_RELAY_SEND = 5;
+/** Message passed on by a common peer: [sourceLen u16][source utf8][flags u8][message] */
+export const FRAME_RELAY_DELIVER = 6;
+/** Players the sender is directly connected to and relays for: [UTF-8 JSON array of ids] */
+export const FRAME_RELAY_LINKS = 7;
+
+/**
+ * From the common peer to the sender: a FRAME_RELAY_SEND was handed to the target's channel.
+ * [targetLen u16][target utf8][flags u8][bytes u32], `bytes` being the size of that frame.
+ */
+export const FRAME_RELAY_ACK = 8;
+
+/** Relay flag: the carried message is a text (JSON string) message, not a binary one. */
+export const RELAY_FLAG_TEXT = 1;
+/** Relay flag: the message travels in the "bulk" lane (transfers), behind the game messages, on both hops. */
+export const RELAY_FLAG_BULK = 2;
+/**
+ * Relay flag: last frame of its sender through the relay, the direct connection takes over.
+ * It carries no message; what the sender sends directly afterwards comes after everything
+ * it sent through the relay.
+ */
+export const RELAY_FLAG_HANDOVER = 4;
+
 /** Fragment flag: the reassembled message is a text (JSON string) message, not a binary one. */
 export const FRAGMENT_FLAG_TEXT = 1;
 
@@ -136,6 +164,68 @@ export function encodeTransferControl(message: unknown): Uint8Array {
 export function decodeTransferControl(bytes: Uint8Array): unknown {
   try {
     return JSON.parse(decoder.decode(bytes.subarray(2)));
+  } catch {
+    return null;
+  }
+}
+
+/** Bytes a relay frame adds around the message it carries, for a given player id. */
+export function relayOverheadBytes(peerId: string): number {
+  return 2 + 2 + encoder.encode(peerId).byteLength + 1;
+}
+
+/**
+ * `peerId` is the target of a FRAME_RELAY_SEND, the source of a FRAME_RELAY_DELIVER.
+ * `flags`: RELAY_FLAG_BULK and/or RELAY_FLAG_HANDOVER (the text flag follows the message type).
+ */
+export function encodeRelayFrame(kind: typeof FRAME_RELAY_SEND | typeof FRAME_RELAY_DELIVER | typeof FRAME_RELAY_ACK, peerId: string, message: string | Uint8Array, flags = 0): Uint8Array {
+  const id = encoder.encode(peerId);
+  if (id.byteLength === 0 || id.byteLength > 0xffff) throw new Error("Player id cannot be carried by a relay frame");
+  const isText = typeof message === "string";
+  const { out, view } = allocate(kind, 2 + id.byteLength + 1, isText ? encoder.encode(message) : message);
+  view.setUint16(2, id.byteLength);
+  out.set(id, 4);
+  view.setUint8(4 + id.byteLength, (flags & ~RELAY_FLAG_TEXT & 0xff) | (isText ? RELAY_FLAG_TEXT : 0));
+  return out;
+}
+
+export function decodeRelayFrame(bytes: Uint8Array): { peerId: string; isText: boolean; bulk: boolean; handover: boolean; message: Uint8Array } | null {
+  if (bytes.byteLength < 5) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const idLength = view.getUint16(2);
+  const headerEnd = 4 + idLength + 1;
+  if (idLength === 0 || bytes.byteLength < headerEnd) return null;
+  const flags = view.getUint8(4 + idLength);
+  return {
+    peerId: decoder.decode(bytes.subarray(4, 4 + idLength)),
+    isText: (flags & RELAY_FLAG_TEXT) !== 0,
+    bulk: (flags & RELAY_FLAG_BULK) !== 0,
+    handover: (flags & RELAY_FLAG_HANDOVER) !== 0,
+    message: bytes.subarray(headerEnd),
+  };
+}
+
+export function encodeRelayAck(target: string, bytes: number, bulk: boolean): Uint8Array {
+  const count = new Uint8Array(4);
+  new DataView(count.buffer).setUint32(0, bytes);
+  return encodeRelayFrame(FRAME_RELAY_ACK, target, count, bulk ? RELAY_FLAG_BULK : 0);
+}
+
+export function decodeRelayAck(bytes: Uint8Array): { target: string; bytes: number; bulk: boolean } | null {
+  const frame = decodeRelayFrame(bytes);
+  if (!frame || frame.message.byteLength !== 4) return null;
+  const count = new DataView(frame.message.buffer, frame.message.byteOffset, 4).getUint32(0);
+  return { target: frame.peerId, bytes: count, bulk: frame.bulk };
+}
+
+export function encodeRelayLinks(peerIds: string[]): Uint8Array {
+  return allocate(FRAME_RELAY_LINKS, 0, encoder.encode(JSON.stringify(peerIds))).out;
+}
+
+export function decodeRelayLinks(bytes: Uint8Array): string[] | null {
+  try {
+    const list: unknown = JSON.parse(decoder.decode(bytes.subarray(2)));
+    return Array.isArray(list) ? list.filter((id): id is string => typeof id === "string") : null;
   } catch {
     return null;
   }

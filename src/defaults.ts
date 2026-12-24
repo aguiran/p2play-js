@@ -18,3 +18,18 @@ export const TRANSFER_MAX_SIZE_BYTES = 67_108_864;
 export const TRANSFER_OFFER_TIMEOUT_MS = 30_000;
 export const TRANSFER_KEEP_PARTIAL_MS = 300_000;
 export const STATE_HANDOVER_TIMEOUT_MS = 2000;
+export const RELAY_DELAY_MS = 3000;
+/** How long messages still arriving through a relay are accepted once the direct connection is up. */
+export const RELAY_HANDOVER_GRACE_MS = 5000;
+/** Upper bound for the number of players a peer may announce it relays for. */
+export const RELAY_MAX_LINKS = 256;
+/** Reliable bytes a relayed player may have on their way to it, per lane: the rest waits at the sender. */
+export const RELAY_WINDOW_BYTES = 1_048_576;
+/** Counted on top of each relayed message, so that many tiny ones are bounded too. */
+export const RELAY_MESSAGE_COST_BYTES = 256;
+/** ICE candidates kept for a player until its description arrives. */
+export const ICE_BUFFER_PER_PLAYER = 64;
+/** Players the roster does not list (yet) whose ICE candidates are kept. */
+export const ICE_BUFFER_UNKNOWN_PLAYERS = 32;
+/** Longest ICE candidate field accepted. Real candidate lines take a few hundred characters. */
+export const ICE_CANDIDATE_MAX_CHARS = 2048;

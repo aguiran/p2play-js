@@ -1,5 +1,5 @@
 import { ConflictResolver } from "./ConflictResolver.js";
-import { applyAtPath, getAtPath } from "./pathUtils.js";
+import { applyAtPath, getAtPath, repairStateShape } from "./pathUtils.js";
 import {
   ConflictResolution,
   DebugOptions,
@@ -9,10 +9,16 @@ import {
   NetMessage,
   NetMessageMeta,
   PlayerId,
+  PlayerState,
   StateDelta,
 } from "../types.js";
 import { EventBus } from "../events/EventBus.js";
-import { isValidNetMessage, readRotation } from "../net/netMessageGuards.js";
+import { isSafePlayerId, isValidNetMessage, readRotation } from "../net/netMessageGuards.js";
+
+/** A player entry is an object; what it holds beyond that is the application's business. */
+function isPlayerEntry(value: unknown): value is PlayerState {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 export class StateManager {
   private state: GlobalGameState;
@@ -69,8 +75,12 @@ export class StateManager {
    * `undefined` removes the key, here and on the peers that receive the delta.
    */
   setPathsValues(changes: Array<{ path: string; value: unknown }>): void {
-    for (const change of changes) {
-      applyAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+    try {
+      for (const change of changes) {
+        applyAtPath(this.state as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+      }
+    } finally {
+      repairStateShape(this.state);
     }
   }
 
@@ -78,25 +88,27 @@ export class StateManager {
     const incoming = msg.state;
     const localId = this.getLocalId();
     // Merge with overwrite for remote players to realign diverged states (keep local player's live state)
+    // Entries that are not what they should be (or sit under an unsafe key) are skipped: one
+    // bad entry must not abort the sync half-way nor break every later loop over the players.
     for (const [pid, pstate] of Object.entries(incoming.players)) {
-      if (pid === localId) continue;
+      if (pid === localId || !isSafePlayerId(pid) || !isPlayerEntry(pstate)) continue;
       this.state.players[pid] = structuredClone(pstate);
     }
     for (const [pid, items] of Object.entries(incoming.inventories)) {
-      if (pid === localId) continue;
+      if (pid === localId || !isSafePlayerId(pid) || !Array.isArray(items)) continue;
       this.state.inventories[pid] = items.map((it) => ({ ...it }));
     }
     // If this is an initial join/rejoin (no seq seen for local), accept host snapshot for localId too
     if (localId && this.lastAppliedSeq.get(localId) === undefined) {
-      const localIncoming = incoming.players[localId];
-      if (localIncoming) this.state.players[localId] = structuredClone(localIncoming);
-      const localInv = incoming.inventories[localId];
-      if (localInv) this.state.inventories[localId] = localInv.map((it) => ({ ...it }));
+      const localIncoming = isSafePlayerId(localId) ? incoming.players[localId] : undefined;
+      if (isPlayerEntry(localIncoming)) this.state.players[localId] = structuredClone(localIncoming);
+      const localInv = isSafePlayerId(localId) ? incoming.inventories[localId] : undefined;
+      if (Array.isArray(localInv)) this.state.inventories[localId] = localInv.map((it) => ({ ...it }));
     }
     // Objects: replace wholesale (not player-owned)
     this.state.objects = structuredClone(incoming.objects);
     // Tick: take the max
-    this.state.tick = Math.max(this.state.tick, incoming.tick);
+    if (Number.isFinite(incoming.tick)) this.state.tick = Math.max(this.state.tick, incoming.tick);
     this.bus.emit("stateSync", this.state);
   }
 

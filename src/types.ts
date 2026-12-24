@@ -22,6 +22,29 @@ export interface GameLibOptions {
   flowControl?: FlowControlOptions;
   /** File / blob transfers (`multiplayer.transfers`). */
   transfers?: TransferOptions;
+  /** Relay through a common peer for players who cannot connect directly. Opt-in. */
+  relay?: RelayOptions;
+}
+
+/**
+ * Relay for two players of a room who cannot establish a direct connection (strict NAT or
+ * firewall, no TURN server). When both are connected to a third player, that one passes their
+ * messages on: the host when it is connected to both, otherwise the common peer with the
+ * smallest id. A relayed player is a regular peer for the application (`peerJoin`, state, moves,
+ * payloads, binary messages, transfers); only voice needs a direct connection.
+ *
+ * Every player of the room must enable it: a player that does not is never relayed nor used as
+ * a relay. A room of two has no third player to relay: it still needs a TURN server.
+ */
+export interface RelayOptions {
+  /** Default: false. */
+  enabled?: boolean;
+  /**
+   * How long (ms) a player listed by the roster may stay without a direct connection before its
+   * messages go through a relay. The direct connection keeps being attempted and takes over as
+   * soon as it is established. Default: 3000.
+   */
+  delayMs?: number;
 }
 
 /**
@@ -159,7 +182,8 @@ export interface NetMessageBase {
   ts: number; // sender timestamp
   from: PlayerId;
   seq?: number; // per-sender monotonic sequence for dedup/ordering
-  ttl?: number; // optional relay budget (host fallback)
+  /** @deprecated Never read. Relaying (`relay` option) happens below the messages and is limited to one hop. */
+  ttl?: number;
 }
 
 export interface MoveMessage extends NetMessageBase {
@@ -239,13 +263,54 @@ export type EventHandlerMap = {
   maxCapacityReached: (maxPlayers: number) => void;
   /** The signaling server sent the list of players present in the room (local player included when the server lists it). */
   roster: (roster: PlayerId[]) => void;
+  /** The connection to the room changed: see `ConnectionState`. Also available from `getConnectionState()`. */
+  connectionState: (state: ConnectionState) => void;
 };
 
 /**
- * Where the direct connection to another player stands: "connected" (usable), "connecting"
- * (offer sent or being answered, not usable yet) or "none" (nothing in progress).
+ * Where the connection to another player stands: "connected" (direct, usable), "relayed"
+ * (usable through a common peer, with the `relay` option), "connecting" (offer sent or being
+ * answered, not usable yet) or "none" (nothing in progress).
  */
-export type PeerConnectionStatus = "connected" | "connecting" | "none";
+export type PeerConnectionStatus = "connected" | "relayed" | "connecting" | "none";
+
+/** State of the link to the signaling server ("idle": `start()` not called yet). */
+export type SignalingStatus = "idle" | "connecting" | "open" | "reconnecting" | "closed";
+
+/**
+ * One word for the status line of a game:
+ * - "idle": `start()` has not been called;
+ * - "connecting": joining the room (signaling server not reached yet, or no roster yet), or other
+ *   players are in the room and none is reachable yet;
+ * - "alone": in the room, nobody else is;
+ * - "connected": at least one other player is reachable (`pending` lists those who are not yet);
+ * - "reconnecting": the signaling server was lost and is being reached again (`reconnect: true`);
+ * - "disconnected": the signaling server is lost for good (unreachable, or lost without
+ *   `reconnect`, or the player id is already in use) and no player is reachable;
+ * - "closed": `stop()` was called.
+ */
+export type ConnectionStatus = "idle" | "connecting" | "alone" | "connected" | "reconnecting" | "disconnected" | "closed";
+
+/** Snapshot of the connection to the room, passed to the `connectionState` event. */
+export interface ConnectionState {
+  status: ConnectionStatus;
+  /**
+   * Link to the signaling server. Players already connected stay connected when it is "closed",
+   * but nobody can join any more: `status` is then still "connected".
+   */
+  signaling: SignalingStatus;
+  /** Players reachable right now (same as `getPeerIds()`). */
+  peers: PlayerId[];
+  /** Those of `peers` reached through a common peer rather than directly (`relay` option). */
+  relayed: PlayerId[];
+  /** Players the roster lists who are not reachable yet. */
+  pending: PlayerId[];
+  /**
+   * Last error code of the signaling layer while it applies: "signaling_unreachable",
+   * "duplicate_id", or a code sent by the server (e.g. "auth_required").
+   */
+  reason?: string;
+}
 
 export type EventName = keyof EventHandlerMap;
 

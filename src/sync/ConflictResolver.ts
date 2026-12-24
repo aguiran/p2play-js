@@ -1,5 +1,5 @@
 import { ConflictResolution, GlobalGameState, NetMessage, StateDelta } from "../types.js";
-import { applyAtPath } from "./pathUtils.js";
+import { applyAtPath, repairStateShape } from "./pathUtils.js";
 import { readRotation } from "../net/netMessageGuards.js";
 
 export class ConflictResolver {
@@ -30,16 +30,22 @@ export class ConflictResolver {
   // Transfer: ensure item exists in sender's inventory
   resolveTransfer(current: GlobalGameState, msg: NetMessage): boolean {
     if (msg.t !== "transfer") return false;
-    const fromInv = current.inventories[msg.from] ?? [];
-    const toInv = current.inventories[msg.to] ?? [];
-    const idx = fromInv.findIndex((i) => i.id === msg.item.id);
+    // A transfer moves a positive amount: a negative one would take items from the receiver,
+    // and zero or NaN would leave empty or broken entries behind.
+    const quantity = msg.item.quantity;
+    if (!Number.isFinite(quantity) || quantity <= 0) return false;
+    const fromInv = current.inventories[msg.from];
+    if (!Array.isArray(fromInv)) return false;
+    const held = current.inventories[msg.to];
+    const toInv = Array.isArray(held) ? held : [];
+    const idx = fromInv.findIndex((i) => i?.id === msg.item.id);
     if (idx === -1) return false;
     const item = fromInv[idx];
-    if (item.quantity < msg.item.quantity) return false;
-    item.quantity -= msg.item.quantity;
+    if (!Number.isFinite(item.quantity) || item.quantity < quantity) return false;
+    item.quantity -= quantity;
     if (item.quantity === 0) fromInv.splice(idx, 1);
-    const existing = toInv.find((i) => i.id === msg.item.id);
-    if (existing) existing.quantity += msg.item.quantity;
+    const existing = toInv.find((i) => i?.id === msg.item.id);
+    if (existing) existing.quantity += quantity;
     else toInv.push({ ...msg.item });
     current.inventories[msg.from] = fromInv;
     current.inventories[msg.to] = toInv;
@@ -47,10 +53,15 @@ export class ConflictResolver {
   }
 
   applyDelta(current: GlobalGameState, delta: StateDelta) {
-    for (const change of delta.changes) {
-      applyAtPath(current as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+    try {
+      for (const change of delta.changes) {
+        applyAtPath(current as unknown as Record<string, unknown>, change.path, structuredClone(change.value));
+      }
+      if (Number.isFinite(delta.tick)) current.tick = Math.max(current.tick, delta.tick);
+    } finally {
+      // Whatever a change did, the state must stay usable by everything that comes next
+      repairStateShape(current);
     }
-    current.tick = Math.max(current.tick, delta.tick);
   }
 }
 
